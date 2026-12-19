@@ -220,7 +220,7 @@ jobs:
       - name: Setup cygwin cross toolchains
         run: |
           echo "${{ env.cygwin_prebuilt_packages }}" | sudo tee /etc/apt/sources.list.d/deb-cygwin.list
-          sudo apt update && sudo apt install cygwin cygwin-gcc cygwin-libiconv cygwin-xclang cygwin-libc++ libxml2
+          sudo apt update && sudo apt install cygwin cygwin-gcc cygwin-libiconv cygwin-xclang cygwin-libc++ libxml2-dev
 
       - name: Checkout
         uses: actions/checkout@v4
