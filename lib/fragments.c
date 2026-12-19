@@ -11,7 +11,10 @@
 #endif
 #include <stdlib.h>
 #include <unistd.h>
+#include <config.h>
+#ifdef HAVE_SYS_MMAN_H
 #include <sys/mman.h>
+#endif
 #include "erofs/err.h"
 #include "erofs/inode.h"
 #include "erofs/print.h"
@@ -49,6 +52,7 @@ struct erofs_packed_inode {
 	unsigned long *uptodate;
 	erofs_mutex_t mutex;
 	u64 uptodate_bits;
+	erofs_off_t pos;
 };
 
 const char *erofs_frags_packedname = "packed_file";
@@ -107,7 +111,7 @@ static erofs_off_t erofs_fragment_longmatch(struct erofs_inode *inode,
 			break;
 
 		if (!inmem) {
-			if (pread(epi->fd, buf[1], sz, pos - sz) != sz)
+			if (erofs_os_pread(epi->fd, buf[1], sz, pos - sz) != sz)
 				break;
 			if (memcmp(buf[0], buf[1], sz))
 				break;
@@ -144,7 +148,7 @@ int erofs_fragment_findmatch(struct erofs_inode *inode,
 	ret = erofs_io_pread(vf, data, s1, fpos + inode->i_size - s1);
 	if (ret != s1) {
 		free(data);
-		return -errno;
+		return ret < 0 ? ret : -EIO;
 	}
 	e1 = s1 - EROFS_TOF_HASHLEN;
 	deduped = 0;
@@ -239,40 +243,45 @@ int erofs_pack_file_from_fd(struct erofs_inode *inode,
 {
 	struct erofs_packed_inode *epi = inode->sbi->packedinode;
 	s64 offset, rc, sz;
-	char *memblock;
+	char *memblock = NULL;
 	bool onheap = false;
 
 	if (__erofs_unlikely(!inode->i_size))
 		return 0;
 
-	offset = lseek(epi->fd, 0, SEEK_CUR);
-	if (offset < 0)
-		return -errno;
+	offset = epi->pos;
 
-	if (vf->ops)
-		memblock = NULL;
-	else
+#ifdef HAVE_SYS_MMAN_H
+	if (!vf->ops) {
 		memblock = mmap(NULL, inode->i_size, PROT_READ,
 				MAP_SHARED, vf->fd, fpos);
-	if (memblock == MAP_FAILED || !memblock) {
+		if (memblock == MAP_FAILED)
+			memblock = NULL;
+	}
+#endif
+	if (!memblock) {
 		erofs_off_t remaining = inode->i_size;
 		struct erofs_vfile vout = { .fd = epi->fd };
 		bool noseek = vf->ops && !vf->ops->pread;
 		off_t pos = fpos;
 
+		memblock = NULL;
+		rc = erofs_os_lseek(epi->fd, offset, SEEK_SET);
+		if (rc < 0) {
+			rc = -errno;
+			goto out;
+		}
 		do {
 			sz = min_t(u64, remaining, UINT_MAX);
 			rc = erofs_io_sendfile(&vout, vf,
 					       noseek ? NULL : &pos, sz);
-			if (rc <= 0)
-				break;
+			if (rc <= 0) {
+				if (!rc)
+					rc = -EIO;
+				goto out;
+			}
 			remaining -= rc;
 		} while (remaining);
-
-		if (remaining && rc >= 0) {
-			rc = -EIO;
-			goto out;
-		}
 
 		sz = min_t(u64, inode->i_size, EROFS_FRAGMENT_INMEM_SZ_MAX);
 		memblock = malloc(sz);
@@ -282,7 +291,8 @@ int erofs_pack_file_from_fd(struct erofs_inode *inode,
 		}
 		onheap = true;
 
-		rc = pread(epi->fd, memblock, sz, offset + inode->i_size - sz);
+		rc = erofs_os_pread(epi->fd, memblock, sz,
+				    offset + inode->i_size - sz);
 		if (rc != sz) {
 			if (rc >= 0) {
 				DBG_BUGON(1);
@@ -291,7 +301,7 @@ int erofs_pack_file_from_fd(struct erofs_inode *inode,
 			goto out;
 		}
 	} else {
-		rc = __erofs_io_write(epi->fd, memblock, inode->i_size);
+		rc = __erofs_io_pwrite(epi->fd, memblock, inode->i_size, offset);
 		if (rc != inode->i_size) {
 			if (rc >= 0)
 				rc = -EIO;
@@ -299,13 +309,16 @@ int erofs_pack_file_from_fd(struct erofs_inode *inode,
 		}
 	}
 
+	epi->pos = offset + inode->i_size;
 	rc = erofs_fragment_pack(inode, memblock, offset, inode->i_size,
 				 tofh, onheap);
 out:
 	if (onheap)
 		free(memblock);
+#ifdef HAVE_SYS_MMAN_H
 	else if (memblock)
 		munmap(memblock, inode->i_size);
+#endif
 	return rc;
 }
 
@@ -332,17 +345,16 @@ int erofs_fragment_commit(struct erofs_inode *inode, u32 tofh)
 		return 0;
 	}
 
-	offset = lseek(epi->fd, 0, SEEK_CUR);
-	if (offset < 0)
-		return -errno;
+	offset = epi->pos;
 
-	ret = write(epi->fd, fi->data, fi->length);
+	ret = __erofs_io_pwrite(epi->fd, fi->data, fi->length, offset);
 	if (ret != fi->length) {
 		if (ret < 0)
-			return -errno;
+			return ret;
 		return -EIO;
 	}
 	offset += fi->length;
+	epi->pos = offset;
 
 	if (!list_empty(&fi->list)) {
 		struct erofs_fragment_bucket *bk = &epi->bks[FRAGMENT_HASH(tofh)];
@@ -356,7 +368,6 @@ int erofs_fragment_commit(struct erofs_inode *inode, u32 tofh)
 		nb = realloc(fi->data, sz);
 		if (!nb) {
 			erofs_up_write(&bk->lock);
-			fi->data = NULL;
 			return -ENOMEM;
 		}
 		fi->data = nb;
@@ -380,7 +391,7 @@ int erofs_flush_packed_inode(struct erofs_importer *im)
 	if (!epi || !erofs_sb_has_fragments(sbi))
 		return 0;
 
-	if (lseek(epi->fd, 0, SEEK_CUR) <= 0)
+	if (!epi->pos)
 		return 0;
 
 	erofs_update_progressinfo("Processing packed data ...");
@@ -391,8 +402,10 @@ int erofs_flush_packed_inode(struct erofs_importer *im)
 	return 0;
 }
 
-int erofs_packedfile(struct erofs_sb_info *sbi)
+int erofs_packedfile(struct erofs_sb_info *sbi, erofs_off_t **ppos)
 {
+	if (ppos)
+		*ppos = &sbi->packedinode->pos;
 	return sbi->packedinode->fd;
 }
 
@@ -449,7 +462,7 @@ int erofs_packedfile_init(struct erofs_sb_info *sbi, bool fragments_mkfs)
 		}
 	}
 
-	epi->fd = erofs_tmpfile();
+	epi->fd = erofs_os_tmpfile();
 	if (epi->fd < 0) {
 		err = epi->fd;
 		goto err_out;
@@ -460,7 +473,6 @@ int erofs_packedfile_init(struct erofs_sb_info *sbi, bool fragments_mkfs)
 			.sbi = sbi,
 			.nid = sbi->packed_nid,
 		};
-		s64 offset;
 
 		err = erofs_read_inode_from_disk(&ei);
 		if (err) {
@@ -469,11 +481,7 @@ int erofs_packedfile_init(struct erofs_sb_info *sbi, bool fragments_mkfs)
 			goto err_out;
 		}
 
-		offset = lseek(epi->fd, ei.i_size, SEEK_SET);
-		if (offset < 0) {
-			err = -errno;
-			goto err_out;
-		}
+		epi->pos = ei.i_size;
 		epi->uptodate_bits = round_up(BLK_ROUND_UP(sbi, ei.i_size),
 					      sizeof(epi->uptodate) * 8);
 		epi->uptodate = calloc(1, epi->uptodate_bits >> 3);
@@ -548,9 +556,8 @@ static void *erofs_packedfile_preload(struct erofs_inode *pi,
 	if (err)
 		goto err_out;
 
-	err = pwrite(epi->fd, buffer, map->m_llen, map->m_la);
+	err = __erofs_io_pwrite(epi->fd, buffer, map->m_llen, map->m_la);
 	if (err < 0) {
-		err = -errno;
 		if (err == -ENOSPC) {
 			memset(epi->uptodate, 0, epi->uptodate_bits >> 3);
 			(void)!ftruncate(epi->fd, 0);
@@ -637,7 +644,7 @@ int erofs_packedfile_read(struct erofs_sb_info *sbi,
 			if (!uptodate)
 				continue;
 
-			err = pread(epi->fd, buf, len, pos);
+			err = erofs_os_pread(epi->fd, buf, len, pos);
 			if (err < 0)
 				break;
 			if (err == len) {

@@ -23,15 +23,25 @@ static inline unsigned int inlinexattr_header_size(struct erofs_inode *vi)
 
 struct erofs_importer;
 
+enum erofs_ovl_xattr {
+	EROFS_OVL_XATTR_OPAQUE,
+	EROFS_OVL_XATTR_ORIGIN,
+	EROFS_OVL_XATTR_IMPURE,
+};
+
 ssize_t erofs_sys_lsetxattr(const char *path, const char *name,
 			    void *value, size_t size);
 
 int erofs_xattr_init(struct erofs_sb_info *sbi);
 int erofs_scan_file_xattrs(struct erofs_inode *inode);
+void erofs_inode_clear_xattrs(struct erofs_inode *inode);
+void erofs_inode_clear_digest(struct erofs_inode *inode);
 int erofs_prepare_xattr_ibody(struct erofs_inode *inode, bool noroom);
 char *erofs_export_xattr_ibody(struct erofs_inode *inode);
 int erofs_load_shared_xattrs_from_path(struct erofs_sb_info *sbi, const char *path,
 				       long inlinexattr_tolerance);
+int erofs_build_shared_xattrs(struct erofs_sb_info *sbi,
+			      long inlinexattr_tolerance);
 int erofs_xattr_insert_name_prefix(const char *prefix);
 int erofs_xattr_set_ishare_prefix(struct erofs_sb_info *sbi,
 				  const char *prefix);
@@ -45,10 +55,11 @@ int erofs_setxattr(struct erofs_inode *inode, int index, const char *name,
 		   const void *value, size_t size);
 int erofs_vfs_setxattr(struct erofs_inode *inode, const char *name,
 		       const void *value, size_t size);
-int erofs_set_opaque_xattr(struct erofs_inode *inode);
-void erofs_clear_opaque_xattr(struct erofs_inode *inode);
-bool erofs_get_opaque_from_disk(struct erofs_inode *inode);
-int erofs_set_origin_xattr(struct erofs_inode *inode);
+bool erofs_is_ovl_xattr(const char *name, enum erofs_ovl_xattr type);
+int erofs_set_ovl_xattr(struct erofs_inode *inode, enum erofs_ovl_xattr type,
+			const void *value, size_t size);
+void erofs_clear_ovl_xattr(struct erofs_inode *inode, enum erofs_ovl_xattr type);
+bool erofs_has_ovl_xattr(struct erofs_inode *inode, enum erofs_ovl_xattr type);
 int erofs_read_xattrs_from_disk(struct erofs_inode *inode);
 
 bool erofs_xattr_prefix_matches(const char *key, unsigned int *index,

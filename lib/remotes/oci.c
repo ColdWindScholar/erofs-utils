@@ -314,7 +314,7 @@ static int ocierofs_parse_auth_header(const char *auth_header,
 			continue;
 
 		len = param_end - param_start;
-		value = strndup(param_start, len);
+		value = erofs_os_strndup(param_start, len);
 		if (!value) {
 			ret = -ENOMEM;
 			goto out;
@@ -360,8 +360,11 @@ static int ocierofs_extract_www_auth_info(const char *resp_data,
 	if (!resp_data)
 		return -EINVAL;
 
-	www_auth = strcasestr(resp_data, "www-authenticate:");
-	if (!www_auth)
+	for (www_auth = (char *)resp_data; *www_auth; ++www_auth)
+		if (curl_strnequal(www_auth, "www-authenticate:",
+				  sizeof("www-authenticate:") - 1))
+			break;
+	if (!*www_auth)
 		return -ENOENT;
 
 	line_end = strchr(www_auth, '\n');
@@ -853,7 +856,7 @@ static int ocierofs_process_tar_stream(struct erofs_importer *importer, int fd,
 				       const struct ocierofs_config *config,
 				       u64 *tar_offset_out)
 {
-	struct erofs_tarfile tarfile = {};
+	struct erofs_tarfile tarfile = { .aufs = true };
 	int ret, decoder, zinfo_fd;
 	struct erofs_vfile vf;
 
@@ -888,7 +891,8 @@ static int ocierofs_process_tar_stream(struct erofs_importer *importer, int fd,
 	} while (!ret);
 
 	if (decoder == EROFS_IOS_DECODER_GZRAN) {
-		zinfo_fd = open(config->zinfo_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+		zinfo_fd = erofs_os_open(config->zinfo_path,
+					 O_WRONLY | O_CREAT | O_TRUNC, 0644);
 		if (zinfo_fd < 0) {
 			ret = -errno;
 		} else {
@@ -1062,7 +1066,7 @@ static int ocierofs_parse_ref(struct ocierofs_ctx *ctx, const char *ref_str)
 		/* a dot or colon before the slash indicating a registry */
 		if ((dot && dot < slash) || (colon && colon < slash)) {
 			len = slash - ref_str;
-			tmp = strndup(ref_str, len);
+			tmp = erofs_os_strndup(ref_str, len);
 			if (!tmp)
 				return -ENOMEM;
 			free(ctx->registry);
@@ -1078,7 +1082,7 @@ static int ocierofs_parse_ref(struct ocierofs_ctx *ctx, const char *ref_str)
 	colon = strchr(repo_part, ':');
 	if (colon) {
 		len = colon - repo_part;
-		tmp = strndup(repo_part, len);
+		tmp = erofs_os_strndup(repo_part, len);
 	} else {
 		tmp = strdup(repo_part);
 	}
@@ -1256,18 +1260,20 @@ static int ocierofs_extract_layer(struct ocierofs_ctx *ctx,
 
 	stream = (struct ocierofs_stream) {
 		.digest = digest,
-		.blobfd = erofs_tmpfile(),
 	};
-	if (stream.blobfd < 0) {
+
+	ret = erofs_os_tmpfile();
+	if (ret < 0) {
 		erofs_err("failed to create temporary file for %s", digest);
-		return -errno;
+		return ret;
 	}
+	stream.blobfd = ret;
 
 	ret = ocierofs_download_blob_to_fd(ctx, digest, auth_header, stream.blobfd);
 	if (ret)
 		goto out;
 
-	if (lseek(stream.blobfd, 0, SEEK_SET) < 0) {
+	if (erofs_os_lseek(stream.blobfd, 0, SEEK_SET) < 0) {
 		erofs_err("failed to seek to beginning of temp file: %s",
 			  strerror(errno));
 		ret = -errno;
@@ -1485,6 +1491,7 @@ static ssize_t ocierofs_io_pread(struct erofs_vfile *vf, void *buf, size_t len, 
 		return ret;
 
 	if (download_buf && download_size > 0) {
+		download_size = min_t(size_t, download_size, len);
 		memcpy(buf, download_buf, download_size);
 		free(download_buf);
 		return download_size;

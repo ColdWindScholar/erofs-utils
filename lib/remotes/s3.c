@@ -5,14 +5,15 @@
  * Created by Yifan Zhao <zhaoyifan28@huawei.com>
  */
 #define _GNU_SOURCE
+#include "erofs/internal.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <ctype.h>
 #include <time.h>
 #include <curl/curl.h>
 #include <libxml/parser.h>
+#include <openssl/evp.h>
 #include <openssl/hmac.h>
-#include "erofs/internal.h"
 #include "erofs/print.h"
 #include "erofs/inode.h"
 #include "../liberofs_chunk.h"
@@ -56,7 +57,7 @@ static const char *s3erofs_parse_host(const char *endpoint, const char **schema)
 	} else {
 		host = split + sizeof("://") - 1;
 		if (schema) {
-			*schema = strndup(endpoint, host - endpoint);
+			*schema = erofs_os_strndup(endpoint, host - endpoint);
 			if (!*schema)
 				return ERR_PTR(-ENOMEM);
 		}
@@ -689,6 +690,25 @@ struct s3erofs_object_iterator {
 	bool is_truncated;
 };
 
+static char *s3erofs_parse_timestamp(const char *str, struct tm *tm)
+{
+	int len = 0;
+
+	memset(tm, 0, sizeof(*tm));
+	if (sscanf(str, "%4d-%2d-%2dT%2d:%2d:%2d%n",
+		   &tm->tm_year, &tm->tm_mon, &tm->tm_mday,
+		   &tm->tm_hour, &tm->tm_min, &tm->tm_sec, &len) != 6 ||
+	    tm->tm_year < 0 || tm->tm_mon < 1 || tm->tm_mon > 12 ||
+	    tm->tm_mday < 1 || tm->tm_mday > 31 ||
+	    tm->tm_hour < 0 || tm->tm_hour > 23 ||
+	    tm->tm_min < 0 || tm->tm_min > 59 ||
+	    tm->tm_sec < 0 || tm->tm_sec > 60)
+		return NULL;
+	tm->tm_year -= 1900;
+	--tm->tm_mon;
+	return (char *)str + len;
+}
+
 static int s3erofs_parse_list_objects_one(xmlNodePtr node,
 					  struct s3erofs_object_info *info)
 {
@@ -705,7 +725,7 @@ static int s3erofs_parse_list_objects_one(xmlNodePtr node,
 				struct tm tm;
 				char *end;
 
-				end = strptime((char *)str, "%Y-%m-%dT%H:%M:%S", &tm);
+				end = s3erofs_parse_timestamp((char *)str, &tm);
 				if (!end || (*end != '.' && *end != 'Z' && *end != '\0')) {
 					xmlFree(str);
 					return -EIO;
@@ -717,10 +737,7 @@ static int s3erofs_parse_list_objects_one(xmlNodePtr node,
 						return -EIO;
 					}
 				}
-				/*
-				 * Not set by strptime(); tells mktime() to determine
-				 * whether daylight saving time is in effect
-				 */
+				/* Let mktime() determine whether DST is in effect. */
 				tm.tm_isdst = -1;
 				info->mtime = mktime(&tm);
 			}
@@ -946,7 +963,7 @@ s3erofs_create_object_iterator(struct erofs_s3 *s3, const char *path,
 			ret = -EINVAL;
 			goto err;
 		}
-		iter->bucket = strndup(path, prefix - path);
+		iter->bucket = erofs_os_strndup(path, prefix - path);
 		iter->prefix = strdup(prefix);
 	}
 
@@ -1111,7 +1128,7 @@ int s3erofs_build_trees(struct erofs_importer *im, struct erofs_s3 *s3,
 	struct s3erofs_object_info *obj;
 	struct erofs_dentry *d;
 	struct erofs_inode *inode;
-	struct stat st;
+	erofs_os_stat_t st;
 	char *trimmed;
 	bool dumb;
 	int ret;
@@ -1415,17 +1432,17 @@ err_free:
 int s3erofs_parse_s3fs_passwd(const char *filepath, char *ak, char *sk)
 {
 	char buf[S3_ACCESS_KEY_LEN + S3_SECRET_KEY_LEN + 3];
-	struct stat st;
+	erofs_os_stat_t st;
 	int fd, n, ret;
 	char *colon;
 
-	fd = open(filepath, O_RDONLY);
+	fd = erofs_os_open(filepath, O_RDONLY);
 	if (fd < 0) {
 		erofs_err("failed to open passwd_file %s", filepath);
 		return -errno;
 	}
 
-	ret = fstat(fd, &st);
+	ret = erofs_os_fstat(fd, &st);
 	if (ret) {
 		ret = -errno;
 		goto err;

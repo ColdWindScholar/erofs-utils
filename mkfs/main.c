@@ -24,8 +24,10 @@
 #include "erofs/exclude.h"
 #include "erofs/block_list.h"
 #include "erofs/compress_hints.h"
+#include "erofs/manifest.h"
 #include "../lib/compressor.h"
 #include "../lib/liberofs_chunk.h"
+#include "../lib/liberofs_file_delta.h"
 #include "../lib/liberofs_gzran.h"
 #include "../lib/liberofs_metabox.h"
 #include "../lib/liberofs_oci.h"
@@ -105,6 +107,8 @@ static struct option long_options[] = {
 	{"MZ", optional_argument, NULL, 537},
 	{"xattr-prefix", required_argument, NULL, 538},
 	{"xattr-inode-digest", optional_argument, NULL, 539},
+	{"manifest", required_argument, NULL, 540},
+	{"omit-fsmeta", no_argument, NULL, 541},
 	{0, 0, 0, 0},
 };
 
@@ -212,7 +216,9 @@ static void usage(int argc, char **argv)
 		" --hard-dereference     dereference hardlinks, add links as separate inodes\n"
 		" --ignore-mtime         use build time instead of strict per-file modification time\n"
 		" --max-extent-bytes=#   set maximum decompressed extent size # in bytes\n"
+		" --manifest=X           build from manifest X and DATADIR, optionally with base images\n"
 		" --mount-point=X        X=prefix of target fs path (default: /)\n"
+		" --omit-fsmeta          omit source fsmeta devices in blob-index rebuilds\n"
 		" --preserve-mtime       keep per-file modification time strictly\n"
 		" --offset=#             skip # bytes at the beginning of IMAGE.\n"
 		" --root-xattr-isize=#   ensure the inline xattr size of the root directory is # bytes at least\n"
@@ -287,6 +293,7 @@ static struct erofsmkfs_cfg {
 	long inlinexattr_tolerance;
 	bool inode_metazone;
 	char chunkbits;
+	bool omit_fsmeta;
 	u64 unix_timestamp;
 	unsigned int total_zcfgs;
 } mkfscfg = {
@@ -326,8 +333,10 @@ static enum {
 	EROFS_MKFS_SOURCE_REBUILD,
 } source_mode;
 
+static const char *manifest_file;
 static unsigned int rebuild_src_count;
 static LIST_HEAD(rebuild_src_list);
+static bool mkfs_manifest_rebuild;
 static u8 fixeduuid[16];
 static bool valid_fixeduuid;
 static unsigned int dsunit;
@@ -657,7 +666,7 @@ static int mkfs_parse_s3_cfg(char *cfg_str)
 
 	p = strchr(cfg_str, ',');
 	if (p) {
-		s3cfg.endpoint = strndup(cfg_str, p - cfg_str);
+		s3cfg.endpoint = erofs_os_strndup(cfg_str, p - cfg_str);
 	} else {
 		s3cfg.endpoint = strdup(cfg_str);
 		return 0;
@@ -698,7 +707,7 @@ static int mkfs_parse_s3_cfg(char *cfg_str)
 		} else if ((p = strstr(opt, "region="))) {
 			p += strlen("region=");
 			opt = strchr(cfg_str, ',');
-			s3cfg.region = opt ? strndup(p, opt - p) : strdup(p);
+			s3cfg.region = opt ? erofs_os_strndup(p, opt - p) : strdup(p);
 		} else {
 			erofs_err("invalid --s3 option %s", opt);
 			return -EINVAL;
@@ -742,7 +751,7 @@ static int erofs_mkfs_strtoll(const char *nptr, char **endptr,
 static int erofs_mkfs_strtol(const char *nptr, char **endptr,
 			     long *res, int base)
 {
-	long long res_ll;
+	long long res_ll = 0;
 	int ret;
 
 	ret = erofs_mkfs_strtoll(nptr, endptr, &res_ll, base);
@@ -966,20 +975,27 @@ static void erofs_rebuild_cleanup(void)
 
 static int mkfs_parse_sources(int argc, char *argv[], int optind)
 {
-	struct stat st;
+	erofs_os_stat_t st;
 	int err, fd;
-	char *s;
+	char *s, *datadir = NULL;
 
+	if (manifest_file) {
+		datadir = argv[--argc];
+		if (optind == argc)
+			goto out_datadir;
+	}
 	switch (source_mode) {
 	case EROFS_MKFS_SOURCE_LOCALDIR:
-		err = lstat((s = argv[optind++]), &st);
+		err = erofs_os_lstat((s = argv[optind++]), &st);
 		if (err) {
 			erofs_err("failed to stat %s: %s", s,
 				  erofs_strerror(-errno));
 			return -ENOENT;
 		}
 		if (S_ISDIR(st.st_mode)) {
-			cfg.c_src_path = realpath(s, NULL);
+			if (datadir)
+				return -EINVAL;
+			cfg.c_src_path = erofs_os_realpath(s, NULL);
 			if (!cfg.c_src_path) {
 				erofs_err("failed to parse source directory: %s",
 					  erofs_strerror(-errno));
@@ -997,7 +1013,7 @@ static int mkfs_parse_sources(int argc, char *argv[], int optind)
 		cfg.c_src_path = strdup(argv[optind++]);
 		if (!cfg.c_src_path)
 			return -ENOMEM;
-		fd = open(cfg.c_src_path, O_RDONLY);
+		fd = erofs_os_open(cfg.c_src_path, O_RDONLY);
 		if (fd < 0) {
 			erofs_err("failed to open tar file: %s", cfg.c_src_path);
 			return -errno;
@@ -1008,8 +1024,8 @@ static int mkfs_parse_sources(int argc, char *argv[], int optind)
 			return err;
 
 		if (erofstar.dumpfile) {
-			fd = open(erofstar.dumpfile,
-				  O_WRONLY | O_CREAT | O_TRUNC, 0644);
+			fd = erofs_os_open(erofstar.dumpfile,
+					   O_WRONLY | O_CREAT | O_TRUNC, 0644);
 			if (fd < 0) {
 				erofs_err("failed to open dumpfile: %s",
 					  erofstar.dumpfile);
@@ -1067,6 +1083,18 @@ static int mkfs_parse_sources(int argc, char *argv[], int optind)
 	} else if (optind < argc) {
 		erofs_err("unexpected argument: %s\n", argv[optind]);
 		return -EINVAL;
+	}
+out_datadir:
+	if (datadir) {
+		if (erofs_os_stat(datadir, &st))
+			return -errno;
+		if (!S_ISDIR(st.st_mode))
+			return -ENOTDIR;
+		s = erofs_os_realpath(datadir, NULL);
+		if (!s)
+			return -errno;
+		free(cfg.c_src_path);
+		cfg.c_src_path = s;
 	}
 	return 0;
 }
@@ -1274,7 +1302,6 @@ static int mkfs_parse_options_cfg(struct erofs_importer_params *params,
 					  optarg);
 				return -EINVAL;
 			}
-			erofs_sb_set_chunked_file(&g_sbi);
 			break;
 		case 12:
 			quiet = true;
@@ -1497,6 +1524,16 @@ static int mkfs_parse_options_cfg(struct erofs_importer_params *params,
 				return err;
 			}
 			break;
+		case 540:
+			if (manifest_file) {
+				erofs_err("duplicated manifest %s", optarg);
+				return -EOPNOTSUPP;
+			}
+			manifest_file = optarg;
+			break;
+		case 541:
+			mkfscfg.omit_fsmeta = true;
+			break;
 		case 'V':
 			version();
 			exit(0);
@@ -1508,6 +1545,9 @@ static int mkfs_parse_options_cfg(struct erofs_importer_params *params,
 			return -EINVAL;
 		}
 	}
+
+	if (manifest_file && source_mode != EROFS_MKFS_SOURCE_LOCALDIR)
+		return -EINVAL;
 
 	/* TODO: can be implemented with (deviceslot) mapped_blkaddr */
 	if (mkfscfg.blobdev_path &&
@@ -1534,6 +1574,9 @@ static int mkfs_parse_options_cfg(struct erofs_importer_params *params,
 			erofs_err("--blobdev is currently incompatible with rebuild mode");
 			return -EINVAL;
 		}
+	} else if (manifest_file) {
+		erofs_err("missing argument: DATADIR");
+		return -EINVAL;
 	} else if (source_mode != EROFS_MKFS_SOURCE_TAR) {
 		erofs_err("missing argument: SOURCE(s)");
 		return -EINVAL;
@@ -1552,6 +1595,19 @@ static int mkfs_parse_options_cfg(struct erofs_importer_params *params,
 			return err;
 	}
 
+	if (mkfscfg.omit_fsmeta && (source_mode != EROFS_MKFS_SOURCE_REBUILD ||
+			    dataimport_mode != EROFS_MKFS_DATA_IMPORT_DEFAULT)) {
+		erofs_err("--omit-fsmeta requires blob-index rebuild mode");
+		return -EINVAL;
+	}
+
+	/*
+	 * TODO: prepare COW target chunk indexes for full-data and
+	 * reserved-space imports.
+	 */
+	mkfs_manifest_rebuild = manifest_file &&
+		source_mode == EROFS_MKFS_SOURCE_REBUILD && !incremental_mode;
+
 	if (quiet) {
 		cfg.c_dbg_lvl = EROFS_ERR;
 		cfg.c_showprogress = false;
@@ -1567,7 +1623,8 @@ static int mkfs_parse_options_cfg(struct erofs_importer_params *params,
 		params->pclusterblks_max = pclustersize_max >> mkfs_blkszbits;
 		params->pclusterblks_def = params->pclusterblks_max;
 	}
-	if (mkfscfg.chunkbits && mkfscfg.chunkbits < mkfs_blkszbits) {
+	if (source_mode != EROFS_MKFS_SOURCE_REBUILD && mkfscfg.chunkbits &&
+	    mkfscfg.chunkbits < mkfs_blkszbits) {
 		erofs_err("chunksize %u must be larger than block size",
 			  1u << mkfscfg.chunkbits);
 		return -EINVAL;
@@ -1624,7 +1681,8 @@ static void erofs_mkfs_default_options(struct erofs_importer_params *params)
 	cfg.c_mt_workers = erofs_get_available_processors();
 	cfg.c_mkfs_segment_size = 16ULL * 1024 * 1024;
 #endif
-	mkfs_blkszbits = ilog2(min_t(u32, getpagesize(), EROFS_MAX_BLOCK_SIZE));
+	mkfs_blkszbits = ilog2(min_t(u32, erofs_os_getpagesize(),
+				    EROFS_MAX_BLOCK_SIZE));
 	params->pclusterblks_max = 1U;
 	params->pclusterblks_def = 1U;
 	g_sbi.feature_incompat = 0;
@@ -1662,79 +1720,93 @@ void erofs_show_progs(int argc, char *argv[])
 
 static int erofs_mkfs_rebuild_load_trees(struct erofs_inode *root)
 {
+	struct erofs_rebuild_params params = {
+		.mergeroot = root,
+	};
 	struct erofs_device_info *devs;
 	struct erofs_sb_info *src;
 	unsigned int extra_devices = 0;
-	erofs_blk_t nblocks;
 	int ret, idx;
-	enum erofs_rebuild_datamode datamode;
 
 	switch (dataimport_mode) {
 	case EROFS_MKFS_DATA_IMPORT_DEFAULT:
-		datamode = EROFS_REBUILD_DATA_BLOB_INDEX;
+		params.datamode = EROFS_REBUILD_DATA_BLOB_INDEX;
 		break;
 	case EROFS_MKFS_DATA_IMPORT_FULLDATA:
-		datamode = EROFS_REBUILD_DATA_FULL;
+		params.datamode = EROFS_REBUILD_DATA_FULL;
 		break;
 	case EROFS_MKFS_DATA_IMPORT_RVSP:
-		datamode = EROFS_REBUILD_DATA_RESVSP;
+		params.datamode = EROFS_REBUILD_DATA_RESVSP;
 		break;
 	default:
 		return -EINVAL;
 	}
 
+	if (params.datamode == EROFS_REBUILD_DATA_BLOB_INDEX) {
+		bool omit_fsmeta;
+
+		/* Assign device ranges in command-line order. */
+		list_for_each_entry_reverse(src, &rebuild_src_list, list) {
+			ret = erofs_read_superblock(src);
+			if (ret)
+				return ret;
+			if (src->blkszbits != g_sbi.blkszbits) {
+				erofs_err("%s: source block size differs from the output",
+					  src->dif0.src_path);
+				return -EINVAL;
+			}
+			omit_fsmeta = mkfscfg.omit_fsmeta && src->extra_devices;
+			if (src->extra_devices >= ARRAY_SIZE(src->blobfd) ||
+			    src->extra_devices + !omit_fsmeta > UINT16_MAX - extra_devices)
+				return -E2BIG;
+			src->dev = extra_devices + 1;
+			extra_devices += src->extra_devices + !omit_fsmeta;
+		}
+		ret = erofs_mkfs_init_devices(&g_sbi, extra_devices);
+		if (ret)
+			return ret;
+		list_for_each_entry(src, &rebuild_src_list, list) {
+			omit_fsmeta = mkfscfg.omit_fsmeta && src->extra_devices;
+			if (!omit_fsmeta) {
+				devs = g_sbi.devs + src->dev - 1;
+				devs->blocks = src->dif0.blocks;
+				/* Preserve the source filename for --vmdk-desc extent paths. */
+				devs->src_path = strdup(src->dif0.src_path);
+				if (!devs->src_path)
+					return -ENOMEM;
+				erofs_uuid_unparse_as_tag(src->uuid, (char *)devs->tag);
+			}
+			for (idx = 0; idx < src->extra_devices; ++idx) {
+				devs = g_sbi.devs + src->dev + idx - omit_fsmeta;
+				devs->blocks = src->devs[idx].blocks;
+				memcpy(devs->tag, src->devs[idx].tag, sizeof(devs->tag));
+				if (omit_fsmeta && !idx && !devs->tag[0])
+					erofs_uuid_unparse_as_tag(src->uuid, (char *)devs->tag);
+			}
+		}
+	}
+
 	list_for_each_entry(src, &rebuild_src_list, list) {
+		if (params.datamode == EROFS_REBUILD_DATA_FULL) {
+			ret = erofs_read_superblock(src);
+			if (ret)
+				return ret;
+			/* TODO: read file data from the actual source device. */
+			if (src->extra_devices) {
+				erofs_err("%s: full-data rebuilds with external devices are not supported",
+					  src->dif0.src_path);
+				return -EOPNOTSUPP;
+			}
+		}
 		src->xamgr = g_sbi.xamgr;
-		ret = erofs_rebuild_load_tree(root, src, datamode);
+		params.sbi = src;
+		params.force_omit_fsmeta = mkfscfg.omit_fsmeta && src->extra_devices;
+		ret = erofs_rebuild_load_tree(&params);
 		src->xamgr = NULL;
 		if (ret) {
 			erofs_err("failed to load %s", src->dif0.src_path);
 			return ret;
 		}
-		if (src->extra_devices > 1) {
-			erofs_err("%s: unsupported number %u of extra devices",
-				  src->dif0.src_path, src->extra_devices);
-			return -EOPNOTSUPP;
-		}
-		extra_devices += src->extra_devices;
-	}
-
-	if (datamode == EROFS_REBUILD_DATA_RESVSP)
-		return 0;
-
-	/* Each blob has either no extra device or only one device for TarFS */
-	if (extra_devices && extra_devices != rebuild_src_count) {
-		erofs_err("extra_devices(%u) is mismatched with source images(%u)",
-			  extra_devices, rebuild_src_count);
-		return -EOPNOTSUPP;
-	}
-
-	if (datamode == EROFS_REBUILD_DATA_FULL)
-		return 0;
-
-	ret = erofs_mkfs_init_devices(&g_sbi, rebuild_src_count);
-	if (ret)
-		return ret;
-
-	devs = g_sbi.devs;
-	list_for_each_entry(src, &rebuild_src_list, list) {
-		u8 *tag = NULL;
-
-		DBG_BUGON(src->dev < 1);
-		idx = src->dev - 1;
-		if (extra_devices) {
-			nblocks = src->devs[0].blocks;
-			tag = src->devs[0].tag;
-		} else {
-			nblocks = src->dif0.blocks;
-			devs[idx].src_path = strdup(src->dif0.src_path);
-		}
-		devs[idx].blocks = nblocks;
-		if (tag && *tag)
-			memcpy(devs[idx].tag, tag, sizeof(devs[0].tag));
-		else
-			/* convert UUID of the source image to a hex string */
-			erofs_uuid_unparse_as_tag(src->uuid, (char *)devs[idx].tag);
 	}
 	return 0;
 }
@@ -1856,6 +1928,11 @@ int main(int argc, char **argv)
 			goto exit;
 		}
 		mkfs_blkszbits = src->blkszbits;
+		if (mkfscfg.chunkbits && mkfscfg.chunkbits < src->blkszbits) {
+			erofs_err("chunksize must be at least the source block size");
+			err = -EINVAL;
+			goto exit;
+		}
 	} else if (mkfs_oci_tarindex_mode) {
 		mkfs_blkszbits = 9;
 		tar_index_512b = true;
@@ -1905,6 +1982,8 @@ int main(int argc, char **argv)
 		mkfscfg.chunkbits = g_sbi.blkszbits;
 	}
 	importer_params.chunkszbits_def = mkfscfg.chunkbits;
+	if (mkfs_manifest_rebuild && !mkfscfg.chunkbits)
+		importer_params.chunkszbits_def = g_sbi.blkszbits;
 	err = erofs_importer_init(&importer);
 	if (err)
 		goto exit;
@@ -1942,13 +2021,15 @@ int main(int argc, char **argv)
 		importer_params.ddev_id_def = mkfscfg.blobdev_path ? 1 : 0;
 	}
 
-	if (tar_index_512b || mkfscfg.chunkbits) {
-		err = erofs_blob_init(&g_sbi, mkfscfg.chunkbits);
+	if (tar_index_512b || importer_params.chunkszbits_def) {
+		err = erofs_blob_init(&g_sbi, importer_params.chunkszbits_def);
 		if (err)
 			goto exit;
 	}
 
-	if (source_mode == EROFS_MKFS_SOURCE_LOCALDIR) {
+	if (source_mode == EROFS_MKFS_SOURCE_LOCALDIR && !manifest_file) {
+		erofs_os_stat_t st;
+
 		err = erofs_load_shared_xattrs_from_path(&g_sbi, cfg.c_src_path,
 						mkfscfg.inlinexattr_tolerance);
 		if (err) {
@@ -1970,6 +2051,14 @@ int main(int argc, char **argv)
 			err = PTR_ERR(root);
 			goto exit;
 		}
+		err = erofs_os_lstat(cfg.c_src_path, &st);
+		if (err) {
+			err = -errno;
+			goto exit;
+		}
+		err = erofs_fill_inode(&importer, root, &st, cfg.c_src_path);
+		if (err)
+			goto exit;
 	} else {
 		err = erofs_xattr_flush_name_prefixes(&importer,
 						      mkfs_plain_xattr_pfx);
@@ -2034,7 +2123,29 @@ int main(int argc, char **argv)
 	if (err < 0)
 		goto exit;
 
-	err = erofs_importer_load_tree(&importer,
+	if (manifest_file) {
+		FILE *fp = fopen(manifest_file, "r");
+
+		if (!fp) {
+			err = -errno;
+			erofs_err("cannot open manifest %s: %s", manifest_file,
+				  erofs_strerror(err));
+			goto exit;
+		}
+		err = erofs_manifest_load(&importer, fp);
+		fclose(fp);
+		if (err)
+			goto exit;
+		if (!incremental_mode) {
+			err = erofs_build_shared_xattrs(&g_sbi, mkfscfg.inlinexattr_tolerance);
+			if (err) {
+				erofs_err("failed to build shared xattrs: %s", erofs_strerror(err));
+				goto exit;
+			}
+		}
+	}
+
+	err = erofs_importer_load_tree(&importer, manifest_file ||
 				       source_mode != EROFS_MKFS_SOURCE_LOCALDIR,
 				       incremental_mode);
 	if (err)
@@ -2091,7 +2202,8 @@ exit:
 			struct erofs_vfile vf;
 			int fd;
 
-			fd = open(mkfs_aws_zinfo_file, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+			fd = erofs_os_open(mkfs_aws_zinfo_file,
+					   O_WRONLY | O_CREAT | O_TRUNC, 0644);
 			if (fd < 0) {
 				err = -errno;
 			} else {

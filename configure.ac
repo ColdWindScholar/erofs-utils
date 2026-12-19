@@ -13,24 +13,52 @@ AC_CONFIG_MACRO_DIR([m4])
 AC_CONFIG_AUX_DIR(config)
 
 AC_CANONICAL_TARGET
+AC_CANONICAL_HOST
 
 build_linux=no
-case "${target_os}" in
+build_windows=no
+case "${host_os}" in
   linux*)
     build_linux=yes
+    ;;
+  mingw*)
+    build_windows=yes
     ;;
 esac
 
 # OS-specific treatment
 AM_CONDITIONAL([OS_LINUX], [test "$build_linux" = "yes"])
+AM_CONDITIONAL([OS_WINDOWS], [test "$build_windows" = "yes"])
 
 AM_INIT_AUTOMAKE([foreign subdir-objects -Wall])
+
+# Enable LFS (e.g. 64-bit off_t) before compiler and feature checks.
+CPPFLAGS="$CPPFLAGS -D_LARGEFILE_SOURCE -D_FILE_OFFSET_BITS=64"
 
 # Checks for programs.
 AM_PROG_AR
 AC_PROG_CC
+AS_CASE([$host_os], [mingw*], [
+  CPPFLAGS="$CPPFLAGS -D__USE_MINGW_ANSI_STDIO=1"
+])
 AC_PROG_INSTALL
 
+dnl Restricted Darwin environments can deny sysctl -n kern.argmax.
+dnl Libtool leaves max_cmd_len empty when that probe fails, so numeric
+dnl comparisons during archive linking emit "integer expression expected".
+AS_CASE([$build_os:$host_os], [darwin*:darwin*], [
+  AS_IF([test -z "$lt_cv_sys_max_cmd_len"], [
+    lt_cv_sys_max_cmd_len=$(
+      arg_max=$(getconf ARG_MAX 2>/dev/null)
+      if test "$arg_max" -ge 4 2>/dev/null; then
+        printf '%s\n' "$((arg_max / 4 * 3))"
+      else
+        # Libtool's BSD fallback with its safety margin.
+        printf '%s\n' 49152
+      fi
+    )
+  ])
+])
 LT_INIT
 
 # Test presence of pkg-config
@@ -242,6 +270,7 @@ AC_CHECK_HEADERS(m4_flatten([
 	linux/types.h
 	linux/xattr.h
 	limits.h
+	regex.h
 	stddef.h
 	stdint.h
 	stdlib.h
@@ -278,11 +307,16 @@ AC_CHECK_DECL(memrchr,[AC_DEFINE(HAVE_MEMRCHR, 1,
    #include <string.h>])
 
 # Checks for library functions.
+AC_SEARCH_LIBS([regcomp], [gnurx regex], [], [
+  AC_CHECK_LIB([tre], [tre_regcomp], [],
+    [AC_MSG_ERROR([POSIX regex support is required (e.g. libgnurx or TRE on Windows)])])
+])
 AC_CHECK_FUNCS(m4_flatten([
 	backtrace
 	copy_file_range
 	fallocate
 	getrandom
+	getline
 	getrlimit
 	gettid
 	gettimeofday
@@ -300,6 +334,7 @@ AC_CHECK_FUNCS(m4_flatten([
 	strdup
 	strerror
 	strrchr
+	strsep
 	strtoull
 	sysconf
 	utimensat]))
@@ -688,7 +723,7 @@ AS_IF([test "x$with_openssl" != "xno"], [
     CPPFLAGS="${openssl_CFLAGS} ${CPPFLAGS}"
     LIBS="${openssl_LIBS} $LIBS"
     AC_CHECK_HEADERS([openssl/hmac.h],[
-      AC_CHECK_LIB(ssl, EVP_sha1, [], [
+      AC_SEARCH_LIBS([EVP_sha1], [crypto], [], [
         AC_MSG_ERROR([openssl doesn't work properly])])
       AC_CHECK_DECL(EVP_sha1, [have_openssl="yes"],
         [AC_MSG_ERROR([openssl doesn't work properly])], [[
@@ -786,9 +821,6 @@ AS_IF([test "x$enable_s3" != "xno"], [
     [have_s3="no"
      AC_MSG_ERROR([S3 disabled: missing libcurl, openssl, or libxml2])])
   ], [have_s3="no"])
-
-# Enable 64-bit off_t
-CFLAGS+=" -D_LARGEFILE_SOURCE -D_FILE_OFFSET_BITS=64"
 
 # Configure fuzzing mode
 AS_IF([test "x$enable_fuzzing" != "xyes"], [], [

@@ -123,13 +123,13 @@ int erofs_iostream_open(struct erofs_iostream *ios, int fd, int decoder)
 			return PTR_ERR(ios->gb);
 	} else {
 		ios->vf.fd = fd;
-		fsz = lseek(fd, 0, SEEK_END);
+		fsz = erofs_os_lseek(fd, 0, SEEK_END);
 		if (fsz <= 0) {
 			ios->feof = !fsz;
 			ios->sz = 0;
 		} else {
 			ios->sz = fsz;
-			if (lseek(fd, 0, SEEK_SET))
+			if (erofs_os_lseek(fd, 0, SEEK_SET))
 				return -EIO;
 #ifdef HAVE_POSIX_FADVISE
 			if (posix_fadvise(fd, 0, 0, POSIX_FADV_SEQUENTIAL))
@@ -418,6 +418,14 @@ int tarerofs_apply_xattrs(struct erofs_inode *inode, struct list_head *xattrs)
 		item->kv[item->namelen] = '\0';
 		erofs_dbg("Recording xattr(%s)=\"%.*s\" (of %u bytes) to file %s",
 			  item->kv, vsz, v, vsz, inode->i_srcpath);
+		/* a .wh..wh..opq preceds trusted.overlay.opaque xattr  */
+		if (inode->opaque &&
+		    erofs_is_ovl_xattr(item->kv, EROFS_OVL_XATTR_OPAQUE))
+			continue;
+		if (erofs_is_ovl_xattr(item->kv, EROFS_OVL_XATTR_ORIGIN))
+			inode->origin = true;
+		if (erofs_is_ovl_xattr(item->kv, EROFS_OVL_XATTR_OPAQUE))
+			inode->opaque |= S_ISDIR(inode->i_mode);
 		ret = erofs_vfs_setxattr(inode, item->kv, v, vsz);
 		if (ret == -ENODATA)
 			erofs_err("Failed to set xattr(%s)=%.*s to file %s",
@@ -519,8 +527,12 @@ int tarerofs_parse_pax_header(struct erofs_iostream *ios,
 					eh->path = NULL;
 					continue;
 				}
-				j = p - 1 - value;
 				eh->path = strdup(value);
+				if (!eh->path) {
+					ret = -ENOMEM;
+					goto out;
+				}
+				j = strlen(eh->path);
 				while (j && eh->path[j - 1] == '/')
 					eh->path[--j] = '\0';
 			} else if (!strncmp(kv, "linkpath=",
@@ -759,7 +771,7 @@ static int tarerofs_write_file_data(struct erofs_inode *inode,
 				nread = -EIO;
 			break;
 		}
-		if (pwrite(fd, buf, nread, off) != nread) {
+		if (erofs_os_pwrite(fd, buf, nread, off) != nread) {
 			nread = -EIO;
 			break;
 		}
@@ -779,7 +791,7 @@ int tarerofs_parse_tar(struct erofs_importer *im, struct erofs_tarfile *tar)
 	struct erofs_inode *root = im->root;
 	bool whout, opq, e = false;
 	char _path[PATH_MAX + 1], *path = _path + 1;
-	struct stat st;
+	erofs_os_stat_t st;
 	mode_t mode;
 	erofs_off_t tar_offset, dataoff;
 
@@ -1035,19 +1047,21 @@ out_eot:
 		major = tarerofs_parsenum(th->devmajor, sizeof(th->devmajor));
 		if (errno) {
 			erofs_err("invalid device major @ %llu", tar_offset);
+			ret = -EIO;
 			goto out;
 		}
 
 		minor = tarerofs_parsenum(th->devminor, sizeof(th->devminor));
 		if (errno) {
 			erofs_err("invalid device minor @ %llu", tar_offset);
+			ret = -EIO;
 			goto out;
 		}
 
-		st.st_rdev = makedev(major, minor);
+		st.st_rdev = erofs_os_makedev(major, minor);
 	} else if (th->typeflag == '1' || th->typeflag == '2') {
 		if (!eh.link)
-			eh.link = strndup(th->linkname, sizeof(th->linkname));
+			eh.link = erofs_os_strndup(th->linkname, sizeof(th->linkname));
 	}
 
 	/* EROFS metadata index referring to the original tar data */
@@ -1080,8 +1094,7 @@ out_eot:
 		 * needed if the tar tree is used soon, thus we have no chance
 		 * to generate it from xattrs.  No impact to mergefs.
 		 */
-		d->inode->opaque = true;
-		ret = erofs_set_opaque_xattr(d->inode);
+		ret = erofs_set_ovl_xattr(d->inode, EROFS_OVL_XATTR_OPAQUE, "y", 1);
 		goto out;
 	} else if (th->typeflag == '1') {	/* hard link cases */
 		struct erofs_dentry *d2;

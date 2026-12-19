@@ -69,6 +69,9 @@
 #ifndef OVL_XATTR_ORIGIN_POSTFIX
 #define OVL_XATTR_ORIGIN_POSTFIX "origin"
 #endif
+#ifndef OVL_XATTR_IMPURE_POSTFIX
+#define OVL_XATTR_IMPURE_POSTFIX "impure"
+#endif
 #ifndef OVL_XATTR_TRUSTED_PREFIX
 #define OVL_XATTR_TRUSTED_PREFIX XATTR_TRUSTED_PREFIX OVL_XATTR_NAMESPACE
 #endif
@@ -77,6 +80,9 @@
 #endif
 #ifndef OVL_XATTR_ORIGIN
 #define OVL_XATTR_ORIGIN OVL_XATTR_TRUSTED_PREFIX OVL_XATTR_ORIGIN_POSTFIX
+#endif
+#ifndef OVL_XATTR_IMPURE
+#define OVL_XATTR_IMPURE OVL_XATTR_TRUSTED_PREFIX OVL_XATTR_IMPURE_POSTFIX
 #endif
 
 static ssize_t erofs_sys_llistxattr(const char *path, char *list, size_t size)
@@ -452,7 +458,7 @@ static bool erofs_is_skipped_xattr(const char *key)
 }
 
 static int read_xattrs_from_file(struct erofs_sb_info *sbi, const char *path,
-				 mode_t mode, struct list_head *ixattrs)
+				 mode_t mode, struct erofs_inode *inode)
 {
 	ssize_t kllen = erofs_sys_llistxattr(path, NULL, 0);
 	char *keylst, *key, *klend;
@@ -507,8 +513,12 @@ static int read_xattrs_from_file(struct erofs_sb_info *sbi, const char *path,
 			goto err;
 		}
 
-		if (ixattrs) {
-			ret = erofs_inode_xattr_add(ixattrs, item);
+		if (inode) {
+			if (erofs_is_ovl_xattr(key, EROFS_OVL_XATTR_ORIGIN))
+				inode->origin = true;
+			if (erofs_is_ovl_xattr(key, EROFS_OVL_XATTR_OPAQUE))
+				inode->opaque |= S_ISDIR(inode->i_mode);
+			ret = erofs_inode_xattr_add(&inode->i_xattrs, item);
 			if (ret < 0)
 				goto err;
 		}
@@ -520,8 +530,8 @@ out:
 	item = erofs_get_selabel_xattr(sbi, path, mode);
 	if (IS_ERR(item))
 		return PTR_ERR(item);
-	if (item && ixattrs)
-		ret = erofs_inode_xattr_add(ixattrs, item);
+	if (item && inode)
+		ret = erofs_inode_xattr_add(&inode->i_xattrs, item);
 	return ret;
 
 err:
@@ -593,24 +603,64 @@ static void erofs_removexattr(struct erofs_inode *inode, const char *key)
 	}
 }
 
-int erofs_set_opaque_xattr(struct erofs_inode *inode)
+void erofs_inode_clear_digest(struct erofs_inode *inode)
 {
-	return erofs_vfs_setxattr(inode, OVL_XATTR_OPAQUE, "y", 1);
+	u8 prefix = inode->sbi->ishare_xattr_prefix_id;
+	struct erofs_inode_xattr_node *node, *n;
+
+	if (!prefix)
+		return;
+	list_for_each_entry_safe(node, n, &inode->i_xattrs, list) {
+		if (node->item->prefix != prefix ||
+		    node->item->len[0] != node->item->prefix_len)
+			continue;
+		list_del(&node->list);
+		put_xattritem(node->item);
+		free(node);
+	}
 }
 
-void erofs_clear_opaque_xattr(struct erofs_inode *inode)
+static const char * const erofs_ovl_xattr_names[] = {
+	[EROFS_OVL_XATTR_OPAQUE] = OVL_XATTR_OPAQUE,
+	[EROFS_OVL_XATTR_ORIGIN] = OVL_XATTR_ORIGIN,
+	[EROFS_OVL_XATTR_IMPURE] = OVL_XATTR_IMPURE,
+};
+
+bool erofs_is_ovl_xattr(const char *name, enum erofs_ovl_xattr type)
 {
-	erofs_removexattr(inode, OVL_XATTR_OPAQUE);
+	return !strcmp(name, erofs_ovl_xattr_names[type]);
 }
 
-bool erofs_get_opaque_from_disk(struct erofs_inode *inode)
+int erofs_set_ovl_xattr(struct erofs_inode *inode, enum erofs_ovl_xattr type,
+			const void *value, size_t size)
 {
-	return (erofs_getxattr(inode, OVL_XATTR_OPAQUE, NULL, 0) >= 0);
+	bool *flag = NULL;
+
+	if (type == EROFS_OVL_XATTR_OPAQUE)
+		flag = &inode->opaque;
+	else if (type == EROFS_OVL_XATTR_ORIGIN)
+		flag = &inode->origin;
+	if (flag) {
+		if (*flag)
+			return 0;
+		*flag = true;
+	}
+	return erofs_vfs_setxattr(inode, erofs_ovl_xattr_names[type], value, size);
 }
 
-int erofs_set_origin_xattr(struct erofs_inode *inode)
+void erofs_clear_ovl_xattr(struct erofs_inode *inode, enum erofs_ovl_xattr type)
 {
-	return erofs_vfs_setxattr(inode, OVL_XATTR_ORIGIN, NULL, 0);
+	erofs_removexattr(inode, erofs_ovl_xattr_names[type]);
+
+	if (type == EROFS_OVL_XATTR_OPAQUE)
+		inode->opaque = false;
+	else if (type == EROFS_OVL_XATTR_ORIGIN)
+		inode->origin = false;
+}
+
+bool erofs_has_ovl_xattr(struct erofs_inode *inode, enum erofs_ovl_xattr type)
+{
+	return erofs_getxattr(inode, erofs_ovl_xattr_names[type], NULL, 0) >= 0;
 }
 
 #ifdef WITH_ANDROID
@@ -659,14 +709,26 @@ static int erofs_droid_xattr_set_caps(struct erofs_inode *inode)
 int erofs_scan_file_xattrs(struct erofs_inode *inode)
 {
 	int ret;
-	struct list_head *ixattrs = &inode->i_xattrs;
 
 	ret = read_xattrs_from_file(inode->sbi, inode->i_srcpath,
-				    inode->i_mode, ixattrs);
+				    inode->i_mode, inode);
 	if (ret < 0)
 		return ret;
 
 	return erofs_droid_xattr_set_caps(inode);
+}
+
+void erofs_inode_clear_xattrs(struct erofs_inode *inode)
+{
+	struct erofs_inode_xattr_node *node, *n;
+
+	list_for_each_entry_safe(node, n, &inode->i_xattrs, list) {
+		list_del(&node->list);
+		put_xattritem(node->item);
+		free(node);
+	}
+	inode->opaque = false;
+	inode->origin = false;
 }
 
 int erofs_read_xattrs_from_disk(struct erofs_inode *inode)
@@ -694,7 +756,7 @@ int erofs_read_xattrs_from_disk(struct erofs_inode *inode)
 		void *value = NULL;
 		size_t size = 0;
 
-		if (!strcmp(key, OVL_XATTR_OPAQUE)) {
+		if (erofs_is_ovl_xattr(key, EROFS_OVL_XATTR_OPAQUE)) {
 			if (!S_ISDIR(inode->i_mode)) {
 				erofs_dbg("file %s: opaque xattr on non-dir",
 					  inode->i_srcpath);
@@ -721,13 +783,10 @@ int erofs_read_xattrs_from_disk(struct erofs_inode *inode)
 				goto out;
 			}
 			DBG_BUGON(ret != size);
-		} else if (S_ISDIR(inode->i_mode) &&
-			   !strcmp(key, OVL_XATTR_ORIGIN)) {
-			ret = 0;
-			inode->whiteouts = true;
-			continue;
 		}
 
+		if (erofs_is_ovl_xattr(key, EROFS_OVL_XATTR_ORIGIN))
+			inode->origin = true;
 		ret = erofs_vfs_setxattr(inode, key, value, size);
 		free(value);
 		if (ret)
@@ -792,7 +851,7 @@ static int erofs_count_all_xattrs_from_path(struct erofs_sb_info *sbi,
 {
 	int ret;
 	DIR *_dir;
-	struct stat st;
+	erofs_os_stat_t st;
 
 	_dir = opendir(path);
 	if (!_dir) {
@@ -832,7 +891,7 @@ static int erofs_count_all_xattrs_from_path(struct erofs_sb_info *sbi,
 			goto fail;
 		}
 
-		ret = lstat(buf, &st);
+		ret = erofs_os_lstat(buf, &st);
 		if (ret) {
 			ret = -errno;
 			goto fail;
@@ -891,6 +950,7 @@ int erofs_xattr_flush_name_prefixes(struct erofs_importer *im, bool plain)
 	struct erofs_buffer_head *bh = NULL;
 	struct erofs_vfile _vf;
 	struct ea_type_node *tnode;
+	erofs_off_t *ppos = NULL;
 	s64 start, offset = 0;
 	int err;
 
@@ -903,11 +963,9 @@ int erofs_xattr_flush_name_prefixes(struct erofs_importer *im, bool plain)
 			vf = bmgr->vf;
 		} else if (may_fragments) {
 			erofs_sb_set_fragments(sbi);
-			_vf = (struct erofs_vfile){ .fd = erofs_packedfile(sbi) };
+			_vf = (struct erofs_vfile){ .fd = erofs_packedfile(sbi, &ppos) };
 			vf = &_vf;
-			offset = lseek(vf->fd, 0, SEEK_CUR);
-			if (offset < 0)
-				return -errno;
+			offset = *ppos;
 			bmgr = NULL;
 		} else {
 			plain = true;
@@ -966,8 +1024,8 @@ int erofs_xattr_flush_name_prefixes(struct erofs_importer *im, bool plain)
 		erofs_bdrop(bh, false);
 	} else {
 		DBG_BUGON(bmgr);
-		if (lseek(vf->fd, offset, SEEK_SET) < 0)
-			return -errno;
+		if (ppos)
+			*ppos = offset;
 	}
 	erofs_sb_set_xattr_prefixes(sbi);
 	return 0;
@@ -992,27 +1050,18 @@ static void erofs_write_xattr_entry(char *buf, struct erofs_xattritem *item)
 			item->prefix, item->kvbuf + item->prefix_len);
 }
 
-int erofs_load_shared_xattrs_from_path(struct erofs_sb_info *sbi, const char *path,
-				       long inlinexattr_tolerance)
+static int erofs_write_shared_xattrs(struct erofs_sb_info *sbi,
+				     unsigned int sharedxattr_count)
 {
 	struct erofs_xattrmgr *xamgr = sbi->xamgr;
 	struct erofs_xattritem *item, *n, **sorted_n;
-	unsigned int sharedxattr_count, p, i;
+	unsigned int p, i;
 	struct erofs_buffer_head *bh;
 	char *buf;
 	int ret;
 	erofs_off_t off;
 	erofs_off_t shared_xattrs_size = 0;
 
-	/* check if xattr or shared xattr is disabled */
-	if (inlinexattr_tolerance < 0 || inlinexattr_tolerance >= INT_MAX)
-		return 0;
-
-	ret = erofs_count_all_xattrs_from_path(sbi, path);
-	if (ret)
-		return ret;
-
-	sharedxattr_count = erofs_cleanxattrs(xamgr, inlinexattr_tolerance);
 	if (!sharedxattr_count)
 		return 0;
 
@@ -1066,6 +1115,43 @@ int erofs_load_shared_xattrs_from_path(struct erofs_sb_info *sbi, const char *pa
 	free(buf);
 	erofs_bdrop(bh, false);
 	return ret;
+}
+
+int erofs_load_shared_xattrs_from_path(struct erofs_sb_info *sbi, const char *path,
+				       long inlinexattr_tolerance)
+{
+	int ret;
+
+	if (inlinexattr_tolerance < 0 || inlinexattr_tolerance >= INT_MAX)
+		return 0;
+	ret = erofs_count_all_xattrs_from_path(sbi, path);
+	if (ret)
+		return ret;
+	return erofs_write_shared_xattrs(sbi,
+			erofs_cleanxattrs(sbi->xamgr, inlinexattr_tolerance));
+}
+
+int erofs_build_shared_xattrs(struct erofs_sb_info *sbi,
+			      long inlinexattr_tolerance)
+{
+	struct erofs_xattrmgr *xamgr = sbi->xamgr;
+	struct erofs_xattritem *item;
+	unsigned int i, count = 0;
+
+	if (inlinexattr_tolerance < 0 || inlinexattr_tolerance >= INT_MAX)
+		return 0;
+	for (i = 0; i < ARRAY_SIZE(xamgr->hash); ++i) {
+		list_for_each_entry(item, xamgr->hash + i, node) {
+			if (item->count > inlinexattr_tolerance) {
+				/* keep shared items alive after inode references drop */
+				++item->count;
+				item->next_shared_xattr = xamgr->shared_xattrs;
+				xamgr->shared_xattrs = item;
+				++count;
+			}
+		}
+	}
+	return erofs_write_shared_xattrs(sbi, count);
 }
 
 char *erofs_export_xattr_ibody(struct erofs_inode *inode)
@@ -1213,7 +1299,8 @@ static int erofs_init_inode_xattrs(struct erofs_inode *vi)
 
 	ih = it.kaddr;
 	vi->xattr_shared_count = ih->h_shared_count;
-	vi->xattr_shared_xattrs = malloc(vi->xattr_shared_count * sizeof(uint));
+	vi->xattr_shared_xattrs = malloc(vi->xattr_shared_count *
+					 sizeof(*vi->xattr_shared_xattrs));
 	if (!vi->xattr_shared_xattrs) {
 		erofs_put_metabuf(&it.buf);
 		return -ENOMEM;

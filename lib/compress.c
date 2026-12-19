@@ -24,6 +24,7 @@
 #endif
 #include "liberofs_cache.h"
 #include "liberofs_compress.h"
+#include "liberofs_rebuild.h"
 #include "liberofs_fragments.h"
 #include "liberofs_metabox.h"
 #include "erofs/decompress.h"
@@ -64,6 +65,8 @@ struct z_erofs_compress_ictx {		/* inode context */
 	struct erofs_compress_work *mtworks;
 #endif
 };
+
+static struct z_erofs_compress_ictx g_ictx;
 
 struct z_erofs_compress_sctx {		/* segment context */
 	union {
@@ -558,7 +561,7 @@ static bool z_erofs_fixup_deduped_fragment(struct z_erofs_compress_sctx *ctx)
 	struct z_erofs_compress_ictx *ictx = ctx->ictx;
 	struct erofs_inode *inode = ictx->inode;
 	struct erofs_sb_info *sbi = inode->sbi;
-	const unsigned int newsize = ctx->remaining + ctx->tail - ctx->head;
+	const erofs_off_t newsize = ctx->remaining + ctx->tail - ctx->head;
 
 	DBG_BUGON(!inode->fragment_size);
 
@@ -648,7 +651,12 @@ retry_aligned:
 
 	/* check if there is enough gain to keep the compressed data */
 	if (ret < 0 || ret * h->compress_threshold / 100 >= e->length) {
-		if (may_inline && len < blksz) {
+		/*
+		 * Inline data is never interlaced, so the uncompressed tail
+		 * of an inode with interlaced pclusters goes to a block.
+		 */
+		if (may_inline && len < blksz &&
+		    !(inode->z_advise & Z_EROFS_ADVISE_INTERLACED_PCLUSTER)) {
 			ret = z_erofs_fill_inline_data(inode,
 					ctx->queue + ctx->head, len, true);
 			if (ret < 0)
@@ -1345,16 +1353,18 @@ int z_erofs_compress_segment(struct z_erofs_compress_sctx *ctx,
 	struct erofs_vfile *vf = ictx->vf;
 	int ret;
 
-	DBG_BUGON(offset != -1 && frag && inode->fragment_size);
-	if (offset != -1 && frag && !inode->fragment_size &&
-	    params->fragdedupe != EROFS_FRAGDEDUPE_OFF) {
-		ret = erofs_fragment_findmatch(inode, vf, ictx->fpos,
-					       ictx->tofh);
-		if (ret < 0)
-			return ret;
-		if (inode->fragment_size > ctx->remaining)
-			inode->fragment_size = ctx->remaining;
-		ctx->remaining -= inode->fragment_size;
+	if (ictx != &g_ictx && offset != -1 && frag) {
+		DBG_BUGON(inode->fragment_size);
+		if (!inode->fragment_size &&
+		    params->fragdedupe != EROFS_FRAGDEDUPE_OFF) {
+			ret = erofs_fragment_findmatch(inode, vf, ictx->fpos,
+						       ictx->tofh);
+			if (ret < 0)
+				return ret;
+			if (inode->fragment_size > ctx->remaining)
+				inode->fragment_size = ctx->remaining;
+			ctx->remaining -= inode->fragment_size;
+		}
 	}
 
 	ctx->pstart = pstart;
@@ -1364,12 +1374,25 @@ int z_erofs_compress_segment(struct z_erofs_compress_sctx *ctx,
 				     Z_EROFS_COMPR_QUEUE_SZ - ctx->tail);
 		int ret;
 
+		if (__erofs_unlikely(!rx)) {
+			/*
+			 * A zero-sized read cannot make progress. Drop already
+			 * consumed data first.
+			 */
+			if (z_erofs_need_refill(ctx))
+				continue;
+			DBG_BUGON(1);
+			erofs_err("Internal queue error on %s",
+				  inode->i_srcpath);
+			return -EFAULT;
+		}
+
 		ret = (offset == -1 ?
 			erofs_io_read(vf, ctx->queue + ctx->tail, rx) :
 			erofs_io_pread(vf, ctx->queue + ctx->tail, rx,
 				       ictx->fpos + offset));
 		if (ret != rx)
-			return -errno;
+			return ret < 0 ? ret : -EIO;
 
 		ctx->remaining -= rx;
 		ctx->tail += rx;
@@ -1578,8 +1601,6 @@ out:
 	z_erofs_free_metadata(inode);
 	return err < 0 ? ERR_PTR(err) : metabuf;
 }
-
-static struct z_erofs_compress_ictx g_ictx;
 
 #ifdef EROFS_MT_ENABLED
 void *z_erofs_mt_wq_tls_alloc(struct erofs_workqueue *wq, void *ptr)
@@ -2169,7 +2190,7 @@ int erofs_write_compressed_file(struct z_erofs_compress_ictx *ictx)
 	};
 	init_list_head(&sctx.extents);
 
-	ret = z_erofs_compress_segment(&sctx, -1, pstart);
+	ret = z_erofs_compress_segment(&sctx, 0, pstart);
 	if (ret)
 		goto err_free_idata;
 
@@ -2481,9 +2502,10 @@ int z_erofs_compress_exit(struct erofs_sb_info *sbi)
 	return 0;
 }
 
-int z_erofs_rebuild_load_metadata(struct erofs_sb_info *dst_sbi,
+int z_erofs_rebuild_load_metadata(struct erofs_rebuild_params *params,
 				  struct erofs_inode *inode)
 {
+	struct erofs_sb_info *dst_sbi = params->mergeroot->sbi;
 	struct erofs_sb_info *sbi = inode->sbi;
 	struct erofs_map_blocks map = {
 		.buf = __EROFS_BUF_INITIALIZER,
@@ -2517,6 +2539,15 @@ int z_erofs_rebuild_load_metadata(struct erofs_sb_info *dst_sbi,
 		if (err)
 			goto err_out;
 
+		if (params->force_omit_fsmeta && (map.m_flags & EROFS_MAP_MAPPED) &&
+		    !(map.m_flags & (EROFS_MAP_META | __EROFS_MAP_FRAGMENT)) &&
+		    !mdev.m_deviceid) {
+			erofs_err("%s: file data refers to the source primary device",
+				  inode->i_srcpath);
+			err = -EINVAL;
+			goto err_out;
+		}
+
 		raw = (map.m_algorithmformat >= Z_EROFS_COMPRESSION_MAX);
 
 		ei = malloc(sizeof(*ei));
@@ -2547,7 +2578,7 @@ int z_erofs_rebuild_load_metadata(struct erofs_sb_info *dst_sbi,
 				.length = map.m_llen,
 				.plen = erofs_blksiz(sbi),
 				.pstart = (pend != EROFS_NULL_ADDR ? pend : 0),
-				.device_id = inode->dev,	/* FIXME! */
+				.device_id = device_id < 0 ? 0 : device_id,
 				.raw = raw,
 				.inlined = true,
 			};
@@ -2560,7 +2591,7 @@ int z_erofs_rebuild_load_metadata(struct erofs_sb_info *dst_sbi,
 				.length = map.m_llen,
 				.plen = map.m_plen,
 				.pstart = mdev.m_pa,
-				.device_id = inode->dev,	/* FIXME! */
+				.device_id = sbi->dev + mdev.m_deviceid - params->force_omit_fsmeta,
 				.partial = map.m_flags & EROFS_MAP_PARTIAL_REF,
 				.raw = raw,
 				.inlined = false,
@@ -2592,6 +2623,8 @@ int z_erofs_rebuild_load_metadata(struct erofs_sb_info *dst_sbi,
 err_free_ei:
 	free(ei);
 err_out:
+	free(inode->idata);
+	inode->idata = NULL;
 	list_for_each_entry_safe(ei, n, &extents, list) {
 		list_del(&ei->list);
 		free(ei);

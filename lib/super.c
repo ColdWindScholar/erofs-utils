@@ -89,7 +89,7 @@ int erofs_read_superblock(struct erofs_sb_info *sbi)
 		return 0;
 
 	read = erofs_io_pread(&sbi->bdev, data, EROFS_MAX_BLOCK_SIZE, 0);
-	if (read < EROFS_SUPER_OFFSET + sizeof(*dsb)) {
+	if (read < 0 || read < EROFS_SUPER_OFFSET + sizeof(*dsb)) {
 		ret = read < 0 ? read : -EIO;
 		erofs_err("cannot read erofs superblock: %s",
 			  erofs_strerror(ret));
@@ -390,28 +390,37 @@ int erofs_superblock_csum_verify(struct erofs_sb_info *sbi)
 
 int erofs_mkfs_init_devices(struct erofs_sb_info *sbi, unsigned int devices)
 {
+	struct erofs_device_info *devs;
 	struct erofs_buffer_head *bh;
+	erofs_off_t slotoff;
 
 	if (!devices)
 		return 0;
 
-	sbi->devs = calloc(devices, sizeof(sbi->devs[0]));
-	if (!sbi->devs)
+	devs = calloc(devices, sizeof(devs[0]));
+	if (!devs)
 		return -ENOMEM;
 
 	bh = erofs_balloc(sbi->bmgr, DEVT,
 			  sizeof(struct erofs_deviceslot) * devices, 0);
 	if (IS_ERR(bh)) {
-		free(sbi->devs);
-		sbi->devs = NULL;
+		free(devs);
 		return PTR_ERR(bh);
 	}
 	erofs_mapbh(NULL, bh->block);
+	slotoff = erofs_btell(bh, false) / EROFS_DEVT_SLOT_SIZE;
+	/* the on-disk devt_slotoff is a 16-bit index */
+	if (slotoff > UINT16_MAX) {
+		erofs_bdrop(bh, true);
+		free(devs);
+		return -EOVERFLOW;
+	}
 	bh->op = &erofs_skip_write_bhops;
 	sbi->bh_devt = bh;
-	sbi->devt_slotoff = erofs_btell(bh, false) / EROFS_DEVT_SLOT_SIZE;
+	sbi->devt_slotoff = slotoff;
 	sbi->extra_devices = devices;
 	erofs_sb_set_device_table(sbi);
+	sbi->devs = devs;
 	return 0;
 }
 
@@ -500,7 +509,7 @@ int erofs_mkfs_format_fs(struct erofs_sb_info *sbi, unsigned int blkszbits,
 int erofs_mkfs_load_fs(struct erofs_sb_info *sbi, unsigned int dsunit)
 {
 	union {
-		struct stat st;
+		erofs_os_stat_t st;
 		erofs_blk_t startblk;
 	} u;
 	struct erofs_bufmgr *bmgr;
@@ -513,6 +522,24 @@ int erofs_mkfs_load_fs(struct erofs_sb_info *sbi, unsigned int dsunit)
 		erofs_err("failed to read superblock of %s: %s", sbi->dif0.src_path,
 			  erofs_strerror(err));
 		return err;
+	}
+
+	if (sbi->sb_size > sizeof(struct erofs_super_block)) {
+		erofs_err("unsupported superblock size %u for incremental builds",
+			  sbi->sb_size);
+		return -EOPNOTSUPP;
+	}
+
+	/*
+	 * TODO: fix up unified block addresses in inherited inodes.
+	 *
+	 * Growing the primary device moves external devices in the unified
+	 * address space, while inherited inodes still use the old addresses.
+	 * Disable incremental builds with external devices for now.
+	 */
+	if (sbi->extra_devices) {
+		erofs_err("incremental builds with external devices are not supported");
+		return -EOPNOTSUPP;
 	}
 
 	err = erofs_io_fstat(&sbi->bdev, &u.st);

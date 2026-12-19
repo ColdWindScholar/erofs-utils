@@ -3,6 +3,7 @@
 #include <unistd.h>
 #include <stdlib.h>
 #include <string.h>
+#include <limits.h>
 #include <sys/stat.h>
 #include <config.h>
 #if defined(HAVE_SYS_SYSMACROS_H)
@@ -82,12 +83,75 @@ struct erofs_dentry *erofs_d_lookup(struct erofs_inode *dir, const char *name)
 	return NULL;
 }
 
-struct erofs_dentry *erofs_rebuild_get_dentry(struct erofs_inode *pwd,
-		char *path, bool aufs, bool *whout, bool *opq, bool to_head)
-{
-	struct erofs_dentry *d = NULL;
-	char *s = path;
+/* Bound symlink chains during path resolution, like the kernel's MAXSYMLINKS. */
+#define EROFS_REBUILD_SYMLINK_DEPTH	40
 
+static struct erofs_dentry *erofs_d_find_any_alias(struct erofs_inode *inode)
+{
+	struct erofs_dentry *d;
+
+	if (IS_ROOT(inode))
+		return NULL;
+	list_for_each_entry(d, &erofs_parent_inode(inode)->i_subdirs, d_child)
+		if (d->inode == inode)
+			return d;
+	return ERR_PTR(-ENOENT);
+}
+
+static struct erofs_dentry *__erofs_rebuild_get_dentry(struct erofs_inode *root,
+		struct erofs_inode *pwd, char *path, bool aufs,
+		bool *whout, bool *opq, bool to_head, unsigned int depth);
+
+static struct erofs_dentry *erofs_rebuild_follow_link(struct erofs_inode *root,
+		struct erofs_inode *pwd, struct erofs_inode *link,
+		unsigned int depth)
+{
+	char target[PATH_MAX + 1];
+	bool dumb_wh, dumb_opq;
+
+	for (;;) {
+		struct erofs_dentry *d;
+		struct erofs_inode *base;
+
+		if (depth++ >= EROFS_REBUILD_SYMLINK_DEPTH)
+			return ERR_PTR(-ELOOP);
+		if (!link->i_link)
+			return ERR_PTR(-ENOENT);
+		if (strlen(link->i_link) > PATH_MAX)
+			return ERR_PTR(-ENAMETOOLONG);
+		strcpy(target, link->i_link);
+
+		/* absolute targets are resolved from the tree root */
+		base = target[0] == '/' ? root : pwd;
+		d = __erofs_rebuild_get_dentry(root, base, target, false,
+					       &dumb_wh, &dumb_opq, false, depth);
+		if (IS_ERR(d) || !d || d->type == EROFS_FT_DIR)
+			return d;
+		if (d->type == EROFS_FT_UNKNOWN) {
+			/* The unresolved target does not own an inode. */
+			list_del(&d->d_child);
+			free(d);
+			return ERR_PTR(-ENOENT);
+		}
+		if (d->type != EROFS_FT_SYMLINK)
+			return ERR_PTR(-ENOTDIR);
+		/* the target is itself a symlink: keep following the chain */
+		pwd = d->inode->i_parent;
+		link = d->inode;
+	}
+}
+
+static struct erofs_dentry *__erofs_rebuild_get_dentry(struct erofs_inode *root,
+		struct erofs_inode *pwd, char *path, bool aufs,
+		bool *whout, bool *opq, bool to_head, unsigned int depth)
+{
+	struct erofs_dentry *d, *parent = NULL;
+	char *s = path;
+	bool parent_cached = false;
+
+	d = (pwd == root ? NULL : erofs_d_find_any_alias(pwd));
+	if (IS_ERR(d))
+		return d;
 	*whout = false;
 	*opq = false;
 
@@ -107,6 +171,11 @@ struct erofs_dentry *erofs_rebuild_get_dentry(struct erofs_inode *pwd,
 		if (__erofs_unlikely(is_dot_dotdot(s))) {
 			if (s[1] == '.') {
 				pwd = pwd->i_parent;
+				d = parent_cached ? parent :
+					(pwd == root ? NULL : erofs_d_find_any_alias(pwd));
+				if (IS_ERR(d))
+					return d;
+				parent_cached = false;
 			}
 		} else {
 			if (aufs && !slash) {
@@ -120,7 +189,21 @@ struct erofs_dentry *erofs_rebuild_get_dentry(struct erofs_inode *pwd,
 				}
 			}
 
+			parent = d;
 			d = erofs_d_lookup(pwd, s);
+			/* follow a symlinked intermediate component like a real fs */
+			if (d && slash && d->type == EROFS_FT_SYMLINK) {
+				d = erofs_rebuild_follow_link(root, pwd,
+							d->inode, depth);
+				if (IS_ERR(d))
+					return d;
+				pwd = d ? d->inode : root;
+				/* The target may have a different parent. */
+				parent_cached = false;
+				*slash = '/';
+				s = slash + 1;
+				continue;
+			}
 			if (d) {
 				if (d->type != EROFS_FT_DIR) {
 					if (slash)
@@ -141,6 +224,7 @@ struct erofs_dentry *erofs_rebuild_get_dentry(struct erofs_inode *pwd,
 				d->type = EROFS_FT_UNKNOWN;
 				d->inode = pwd;
 			}
+			parent_cached = true;
 			pwd = d->inode;
 		}
 
@@ -152,12 +236,21 @@ struct erofs_dentry *erofs_rebuild_get_dentry(struct erofs_inode *pwd,
 	return d;
 }
 
-static int erofs_rebuild_load_chunk_index(struct erofs_sb_info *dst_sb,
+struct erofs_dentry *erofs_rebuild_get_dentry(struct erofs_inode *pwd,
+		char *path, bool aufs, bool *whout, bool *opq, bool to_head)
+{
+	return __erofs_rebuild_get_dentry(pwd, pwd, path, aufs, whout, opq,
+					  to_head, 0);
+}
+
+static int erofs_rebuild_load_chunk_index(struct erofs_rebuild_params *params,
 					  struct erofs_inode *inode)
 {
+	struct erofs_sb_info *dst_sb = params->mergeroot->sbi;
 	int ret;
-	unsigned int count, unit, chunkbits, i;
-	struct erofs_inode_chunk_index *idx;
+	unsigned int unit, chunkbits;
+	struct erofs_chunkitem **idx;
+	u64 count, i;
 	erofs_off_t chunksize;
 	erofs_blk_t blkaddr;
 
@@ -183,11 +276,13 @@ static int erofs_rebuild_load_chunk_index(struct erofs_sb_info *dst_sb,
 	}
 
 	chunksize = 1ULL << chunkbits;
-	count = DIV_ROUND_UP(inode->i_size, chunksize);
+	count = inode->i_size / chunksize + !!(inode->i_size % chunksize);
 
 	unit = sizeof(struct erofs_inode_chunk_index);
+	if (count > min_t(u64, UINT_MAX, SSIZE_MAX) / unit)
+		return -E2BIG;
 	inode->extent_isize = count * unit;
-	idx = calloc(count, max(sizeof(*idx), sizeof(void *)));
+	idx = calloc(count, max_t(size_t, sizeof(*idx), unit));
 	if (!idx)
 		return -ENOMEM;
 	inode->chunkindexes = idx;
@@ -198,21 +293,48 @@ static int erofs_rebuild_load_chunk_index(struct erofs_sb_info *dst_sb,
 			.buf = __EROFS_BUF_INITIALIZER,
 		};
 
-		map.m_la = i << chunkbits;
+		map.m_la = (erofs_off_t)i << chunkbits;
 		ret = erofs_map_blocks(inode, &map, 0);
 		if (ret)
 			goto err;
 
-		blkaddr = erofs_blknr(dst_sb, map.m_pa);
-		chunk = erofs_get_unhashed_chunk(dst_sb, inode->dev, blkaddr, 0);
+		if (!(map.m_flags & EROFS_MAP_MAPPED)) {
+			chunk = erofs_get_unhashed_chunk(dst_sb, 0, EROFS_NULL_ADDR, 0);
+		} else {
+			struct erofs_sb_info *src = inode->sbi;
+			struct erofs_map_dev mdev = {
+				.m_deviceid = map.m_deviceid,
+				.m_pa = map.m_pa,
+			};
+
+			ret = erofs_map_dev(src, &mdev);
+			if (ret)
+				goto err;
+			blkaddr = erofs_blknr(src, mdev.m_pa);
+			/* dif->blocks may be 0; only uniaddr is valid for mapping */
+			if (erofs_blkoff(src, mdev.m_pa)) {
+				ret = -EFSCORRUPTED;
+				goto err;
+			}
+			if (params->force_omit_fsmeta && !mdev.m_deviceid) {
+				erofs_err("%s: file data refers to the source primary device",
+					  inode->i_srcpath);
+				ret = -EINVAL;
+				goto err;
+			}
+			chunk = erofs_get_unhashed_chunk(dst_sb,
+				params->sbi->dev + mdev.m_deviceid - params->force_omit_fsmeta,
+				blkaddr, 0);
+		}
 		if (IS_ERR(chunk)) {
 			ret = PTR_ERR(chunk);
 			goto err;
 		}
-		*(void **)idx++ = chunk;
+		*idx++ = chunk;
 
 	}
 	inode->datalayout = EROFS_INODE_CHUNK_BASED;
+	inode->u.chunkbits = chunkbits;
 	inode->u.chunkformat = EROFS_CHUNK_FORMAT_INDEXES;
 	inode->u.chunkformat |= chunkbits - dst_sb->blkszbits;
 	return 0;
@@ -222,15 +344,15 @@ err:
 	return ret;
 }
 
-static int erofs_rebuild_write_blob_index(struct erofs_sb_info *dst_sb,
+static int erofs_rebuild_write_blob_index(struct erofs_rebuild_params *params,
 					  struct erofs_inode *inode)
 {
-	int z_erofs_rebuild_load_metadata(struct erofs_sb_info *dst_sb,
+	int z_erofs_rebuild_load_metadata(struct erofs_rebuild_params *params,
 					  struct erofs_inode *inode);
 
 	if (is_inode_layout_compression(inode))
-		return z_erofs_rebuild_load_metadata(dst_sb, inode);
-	return erofs_rebuild_load_chunk_index(dst_sb, inode);
+		return z_erofs_rebuild_load_metadata(params, inode);
+	return erofs_rebuild_load_chunk_index(params, inode);
 }
 
 static int erofs_rebuild_write_full_data(struct erofs_inode *inode)
@@ -298,10 +420,10 @@ static int erofs_rebuild_write_full_data(struct erofs_inode *inode)
 	return err;
 }
 
-static int erofs_rebuild_update_inode(struct erofs_sb_info *dst_sb,
-				      struct erofs_inode *inode,
-				      enum erofs_rebuild_datamode datamode)
+static int erofs_rebuild_update_inode(struct erofs_rebuild_params *params,
+				      struct erofs_inode *inode)
 {
+	enum erofs_rebuild_datamode datamode = params->datamode;
 	int err = 0;
 
 	switch (inode->i_mode & S_IFMT) {
@@ -313,8 +435,8 @@ static int erofs_rebuild_update_inode(struct erofs_sb_info *dst_sb,
 	case S_IFIFO:
 	case S_IFSOCK:
 		inode->i_size = 0;
-		erofs_dbg("\tdev: %d %d", major(inode->u.i_rdev),
-			  minor(inode->u.i_rdev));
+		erofs_dbg("\tdev: %d %d", erofs_os_major(inode->u.i_rdev),
+			  erofs_os_minor(inode->u.i_rdev));
 		inode->u.i_rdev = erofs_new_encode_dev(inode->u.i_rdev);
 		break;
 	case S_IFDIR:
@@ -340,7 +462,7 @@ static int erofs_rebuild_update_inode(struct erofs_sb_info *dst_sb,
 			break;
 		}
 		if (datamode == EROFS_REBUILD_DATA_BLOB_INDEX)
-			err = erofs_rebuild_write_blob_index(dst_sb, inode);
+			err = erofs_rebuild_write_blob_index(params, inode);
 		else if (datamode == EROFS_REBUILD_DATA_RESVSP)
 			inode->datasource = EROFS_INODE_DATA_SOURCE_RESVSP;
 		else if (datamode == EROFS_REBUILD_DATA_FULL)
@@ -359,8 +481,7 @@ struct erofs_rebuild_dir_context {
 	struct erofs_dir_context ctx;
 	struct erofs_inode *mergedir;	/* parent directory in the merged tree */
 	union {
-		/* indicate how to import inode data */
-		enum erofs_rebuild_datamode datamode;
+		struct erofs_rebuild_params *params;
 		struct {
 			u64 *nr_subdirs;
 			unsigned int *i_nlink;
@@ -417,13 +538,30 @@ static int erofs_rebuild_dirent_iter(struct erofs_dir_context *ctx)
 			goto out;
 		mergedir = d->inode;
 		if (erofs_inode_is_whiteout(&src)) {
-			mergedir->opaque = true;
+			/*
+			 * The upper directory hides this whiteout, but older
+			 * layers must stay hidden as well.  Mark the merged
+			 * directory opaque to stop both the current tree merge
+			 * and a later overlayfs merge.
+			 */
+			ret = erofs_set_ovl_xattr(mergedir,
+						  EROFS_OVL_XATTR_OPAQUE,
+						  "y", 1);
 			goto out;
 		}
 		if (!S_ISDIR(src.i_mode))
 			goto out;
-		mergedir->opaque |= erofs_get_opaque_from_disk(&src);
+		/*
+		 * The lower directory is opaque, so layers below it must stay
+		 * hidden.  Preserve that property on the merged directory.
+		 */
+		if (erofs_has_ovl_xattr(&src, EROFS_OVL_XATTR_OPAQUE))
+			ret = erofs_set_ovl_xattr(mergedir,
+						  EROFS_OVL_XATTR_OPAQUE,
+						  "y", 1);
 		erofs_inode_free_xattrs(&src);
+		if (ret)
+			goto out;
 		inode = dir = &src;
 	} else {
 		u64 nid;
@@ -473,8 +611,7 @@ static int erofs_rebuild_dirent_iter(struct erofs_dir_context *ctx)
 			inode->i_ino[1] = inode->nid;
 			inode->i_nlink = 1;
 
-			ret = erofs_rebuild_update_inode(&g_sbi, inode,
-							 rctx->datamode);
+			ret = erofs_rebuild_update_inode(rctx->params, inode);
 			if (ret) {
 				erofs_iput(inode);
 				goto out;
@@ -499,17 +636,17 @@ static int erofs_rebuild_dirent_iter(struct erofs_dir_context *ctx)
 	}
 
 	/* reset sbi, nid after subdirs are all loaded for the final dump */
-	inode->sbi = &g_sbi;
+	inode->sbi = rctx->params->mergeroot->sbi;
 	inode->nid = EROFS_NID_UNALLOCATED;
 out:
 	free(path);
 	return ret;
 }
 
-int erofs_rebuild_load_tree(struct erofs_inode *root, struct erofs_sb_info *sbi,
-			    enum erofs_rebuild_datamode mode)
+int erofs_rebuild_load_tree(struct erofs_rebuild_params *params)
 {
-	struct erofs_sb_info *dst_sbi = root->sbi;
+	struct erofs_sb_info *dst_sbi = params->mergeroot->sbi;
+	struct erofs_sb_info *sbi = params->sbi;
 	struct erofs_inode inode = {};
 	struct erofs_rebuild_dir_context ctx;
 	char uuid_str[37];
@@ -527,7 +664,7 @@ int erofs_rebuild_load_tree(struct erofs_inode *root, struct erofs_sb_info *sbi,
 		return ret;
 	}
 
-	if (mode == EROFS_REBUILD_DATA_BLOB_INDEX) {
+	if (params->datamode == EROFS_REBUILD_DATA_BLOB_INDEX) {
 		if (erofs_sb_has_ztailpacking(sbi))
 			erofs_sb_set_ztailpacking(dst_sbi);
 		if (erofs_sb_has_dedupe(sbi))
@@ -536,7 +673,8 @@ int erofs_rebuild_load_tree(struct erofs_inode *root, struct erofs_sb_info *sbi,
 		    !erofs_sb_has_big_pcluster(dst_sbi)) {
 			erofs_err("failed to load tree from image %d with big pclusters",
 				  sbi->dev);
-			return -EOPNOTSUPP;
+			ret = -EOPNOTSUPP;
+			goto out;
 		}
 		if (erofs_sb_has_48bit(sbi))
 			erofs_sb_set_48bit(dst_sbi);
@@ -547,19 +685,22 @@ int erofs_rebuild_load_tree(struct erofs_inode *root, struct erofs_sb_info *sbi,
 	ret = erofs_read_inode_from_disk(&inode);
 	if (ret) {
 		erofs_err("failed to read root inode of %s", fsid);
-		return ret;
+		goto out;
 	}
 	inode.i_srcpath = strdup("/");
-	if (!inode.i_srcpath)
-		return -ENOMEM;
+	if (!inode.i_srcpath) {
+		ret = -ENOMEM;
+		goto out;
+	}
 
 	ctx = (struct erofs_rebuild_dir_context) {
 		.ctx.dir = &inode,
 		.ctx.cb = erofs_rebuild_dirent_iter,
-		.mergedir = root,
-		.datamode = mode,
+		.mergedir = params->mergeroot,
+		.params = params,
 	};
 	ret = erofs_iterate_dir(&ctx.ctx, false);
+out:
 	free(inode.i_srcpath);
 	return ret;
 }
@@ -577,7 +718,7 @@ static int erofs_rebuild_basedir_dirent_iter(struct erofs_dir_context *ctx)
 	if (ctx->dot_dotdot)
 		return 0;
 
-	dname = strndup(ctx->dname, ctx->de_namelen);
+	dname = erofs_os_strndup(ctx->dname, ctx->de_namelen);
 	if (!dname)
 		return -ENOMEM;
 	d = erofs_rebuild_get_dentry(mergedir, dname, false,
@@ -587,6 +728,7 @@ static int erofs_rebuild_basedir_dirent_iter(struct erofs_dir_context *ctx)
 		goto out;
 	}
 
+	ret = 0;
 	if (d->type == EROFS_FT_UNKNOWN) {
 		d->nid = ctx->de_nid;
 		d->type = ctx->de_ftype;
@@ -601,21 +743,24 @@ static int erofs_rebuild_basedir_dirent_iter(struct erofs_dir_context *ctx)
 		/* The base image appears to be corrupted */
 		DBG_BUGON(1);
 		ret = -EFSCORRUPTED;
-		goto out;
-	} else {
+	} else if (S_ISDIR(d->inode->i_mode)) {
 		struct erofs_inode *inode = d->inode;
 
+		/* the upper directory hides this whiteout */
+		if (ctx->de_ftype == EROFS_FT_CHRDEV &&
+		    erofs_nid_is_whiteout(dir->sbi, ctx->de_nid))
+			ret = erofs_set_ovl_xattr(inode,
+					EROFS_OVL_XATTR_OPAQUE, "y", 1);
+
 		/* update sub-directories only for recursively loading */
-		if (S_ISDIR(inode->i_mode) &&
-		    (ctx->de_ftype == EROFS_FT_DIR ||
-		     ctx->de_ftype == EROFS_FT_UNKNOWN)) {
+		if (ctx->de_ftype == EROFS_FT_DIR ||
+		    ctx->de_ftype == EROFS_FT_UNKNOWN) {
 			erofs_remove_ihash(inode);
 			inode->dev = dir->sbi->dev;
 			inode->i_ino[1] = ctx->de_nid;
 			erofs_insert_ihash(inode);
 		}
 	}
-	ret = 0;
 out:
 	free(dname);
 	return ret;
@@ -649,6 +794,13 @@ int erofs_rebuild_load_basedir(struct erofs_inode *dir, u64 *nr_subdirs,
 		DBG_BUGON(1);
 		return 0;
 	}
+
+	/* the lower opaque directory gets merged */
+	if (erofs_has_ovl_xattr(&fakeinode, EROFS_OVL_XATTR_OPAQUE))
+		ret = erofs_set_ovl_xattr(dir, EROFS_OVL_XATTR_OPAQUE, "y", 1);
+	erofs_inode_free_xattrs(&fakeinode);
+	if (ret)
+		return ret;
 
 	ctx = (struct erofs_rebuild_dir_context) {
 		.ctx.dir = &fakeinode,

@@ -12,7 +12,10 @@
 #endif
 #include <stdlib.h>
 #include <sys/stat.h>
+#include <config.h>
+#ifdef HAVE_SYS_IOCTL_H
 #include <sys/ioctl.h>
+#endif
 #include "erofs/internal.h"
 #ifdef HAVE_LINUX_FS_H
 #include <linux/fs.h>
@@ -26,7 +29,7 @@
 #define EROFS_MODNAME	"erofs_io"
 #include "erofs/print.h"
 
-ssize_t __erofs_io_write(int fd, const void *buf, size_t len)
+static ssize_t __erofs_io_write(int fd, const void *buf, size_t len)
 {
 	ssize_t ret, written = 0;
 
@@ -48,8 +51,10 @@ ssize_t __erofs_io_write(int fd, const void *buf, size_t len)
 	return written;
 }
 
-int erofs_io_fstat(struct erofs_vfile *vf, struct stat *buf)
+int erofs_io_fstat(struct erofs_vfile *vf, erofs_os_stat_t *buf)
 {
+	int ret;
+
 	if (__erofs_unlikely(cfg.c_dry_run)) {
 		buf->st_size = 0;
 		buf->st_mode = S_IFREG | 0777;
@@ -58,27 +63,16 @@ int erofs_io_fstat(struct erofs_vfile *vf, struct stat *buf)
 
 	if (vf->ops)
 		return vf->ops->fstat(vf, buf);
-	return fstat(vf->fd, buf);
+	ret = erofs_os_fstat(vf->fd, buf);
+	return ret < 0 ? -errno : ret;
 }
 
-ssize_t erofs_io_pwrite(struct erofs_vfile *vf, const void *buf,
-			u64 pos, size_t len)
+ssize_t __erofs_io_pwrite(int fd, const void *buf, size_t len, u64 pos)
 {
 	ssize_t ret, written = 0;
 
-	if (__erofs_unlikely(cfg.c_dry_run))
-		return 0;
-
-	if (vf->ops)
-		return vf->ops->pwrite(vf, buf, pos, len);
-
-	pos += vf->offset;
 	do {
-#ifdef HAVE_PWRITE64
-		ret = pwrite64(vf->fd, buf, len, (off64_t)pos);
-#else
-		ret = pwrite(vf->fd, buf, len, (off_t)pos);
-#endif
+		ret = erofs_os_pwrite(fd, buf, len - written, (off_t)pos);
 		if (ret <= 0) {
 			if (!ret)
 				break;
@@ -94,6 +88,17 @@ ssize_t erofs_io_pwrite(struct erofs_vfile *vf, const void *buf,
 	} while (written < len);
 
 	return written;
+}
+
+ssize_t erofs_io_pwrite(struct erofs_vfile *vf, const void *buf,
+			u64 pos, size_t len)
+{
+	if (__erofs_unlikely(cfg.c_dry_run))
+		return 0;
+
+	if (vf->ops)
+		return vf->ops->pwrite(vf, buf, pos, len);
+	return __erofs_io_pwrite(vf->fd, buf, len, pos + vf->offset);
 }
 
 ssize_t erofs_io_pwritev(struct erofs_vfile *vf, const struct iovec *iov,
@@ -118,11 +123,10 @@ ssize_t erofs_io_pwritev(struct erofs_vfile *vf, const struct iovec *iov,
 	written = 0;
 	for (i = 0; i < iovcnt; ++i) {
 		ret = erofs_io_pwrite(vf, iov[i].iov_base, pos, iov[i].iov_len);
-		if (ret < iov[i].iov_len) {
-			if (ret < 0)
-				return ret;
+		if (ret < 0)
+			return ret;
+		if (ret < iov[i].iov_len)
 			return written + ret;
-		}
 		written += iov[i].iov_len;
 		pos += iov[i].iov_len;
 	}
@@ -139,7 +143,7 @@ int erofs_io_fsync(struct erofs_vfile *vf)
 	if (vf->ops)
 		return vf->ops->fsync(vf);
 
-	ret = fsync(vf->fd);
+	ret = erofs_os_fsync(vf->fd);
 	if (ret) {
 		erofs_err("failed to fsync(!): %s", strerror(errno));
 		return -errno;
@@ -186,18 +190,21 @@ int erofs_io_fallocate(struct erofs_vfile *vf, u64 offset,
 	while (len > sizeof(erofs_zeroed)) {
 		ret = erofs_io_pwrite(vf, erofs_zeroed, offset,
 				      sizeof(erofs_zeroed));
-		if (ret < 0)
-			return (int)ret;
+		if (ret <= 0)
+			return ret < 0 ? ret : -EIO;
 		len -= ret;
 		offset += ret;
 	}
-	return erofs_io_pwrite(vf, erofs_zeroed, offset, len) == len ? 0 : -EIO;
+	ret = erofs_io_pwrite(vf, erofs_zeroed, offset, len);
+	if (ret < 0)
+		return ret;
+	return ret == len ? 0 : -EIO;
 }
 
 int erofs_io_ftruncate(struct erofs_vfile *vf, u64 length)
 {
 	int ret;
-	struct stat st;
+	erofs_os_stat_t st;
 
 	if (__erofs_unlikely(cfg.c_dry_run))
 		return 0;
@@ -205,7 +212,7 @@ int erofs_io_ftruncate(struct erofs_vfile *vf, u64 length)
 	if (vf->ops)
 		return vf->ops->ftruncate(vf, length);
 
-	ret = fstat(vf->fd, &st);
+	ret = erofs_os_fstat(vf->fd, &st);
 	if (ret) {
 		erofs_err("failed to fstat: %s", strerror(errno));
 		return -errno;
@@ -213,7 +220,8 @@ int erofs_io_ftruncate(struct erofs_vfile *vf, u64 length)
 	length += vf->offset;
 	if (S_ISBLK(st.st_mode) || st.st_size == length)
 		return 0;
-	return ftruncate(vf->fd, length);
+	ret = ftruncate(vf->fd, length);
+	return ret < 0 ? -errno : ret;
 }
 
 ssize_t erofs_io_pread(struct erofs_vfile *vf, void *buf, size_t len, u64 pos)
@@ -228,11 +236,7 @@ ssize_t erofs_io_pread(struct erofs_vfile *vf, void *buf, size_t len, u64 pos)
 
 	pos += vf->offset;
 	do {
-#ifdef HAVE_PREAD64
-		ret = pread64(vf->fd, buf, len, (off64_t)pos);
-#else
-		ret = pread(vf->fd, buf, len, (off_t)pos);
-#endif
+		ret = erofs_os_pread(vf->fd, buf, len - read, (off_t)pos);
 		if (ret <= 0) {
 			if (!ret)
 				break;
@@ -289,7 +293,7 @@ int erofs_dev_open(struct erofs_sb_info *sbi, const char *dev, int flags)
 {
 	bool ro = (flags & O_ACCMODE) == O_RDONLY;
 	bool truncate = flags & O_TRUNC;
-	struct stat st;
+	erofs_os_stat_t st;
 	int fd, ret;
 
 #if defined(HAVE_SYS_STATFS_H) && defined(HAVE_FSTATFS)
@@ -297,7 +301,7 @@ int erofs_dev_open(struct erofs_sb_info *sbi, const char *dev, int flags)
 
 repeat:
 #endif
-	fd = open(dev, (ro ? O_RDONLY : O_RDWR | O_CREAT) | O_BINARY, 0644);
+	fd = erofs_os_open(dev, (ro ? O_RDONLY : O_RDWR | O_CREAT) | O_BINARY, 0644);
 	if (fd < 0) {
 		erofs_err("failed to open %s: %s", dev, strerror(errno));
 		return -errno;
@@ -306,7 +310,7 @@ repeat:
 	if (ro || !truncate)
 		goto out;
 
-	ret = fstat(fd, &st);
+	ret = erofs_os_fstat(fd, &st);
 	if (ret) {
 		erofs_err("failed to fstat(%s): %s", dev, strerror(errno));
 		close(fd);
@@ -397,7 +401,7 @@ void erofs_blob_closeall(struct erofs_sb_info *sbi)
 
 int erofs_blob_open_ro(struct erofs_sb_info *sbi, const char *dev)
 {
-	int fd = open(dev, O_RDONLY | O_BINARY);
+	int fd = erofs_os_open(dev, O_RDONLY | O_BINARY);
 
 	if (fd < 0) {
 		erofs_err("failed to open(%s).", dev);
@@ -455,11 +459,7 @@ static ssize_t __erofs_copy_file_range(int fd_in, u64 *off_in,
 		char *end, *p;
 
 		to_read = min_t(size_t, length, sizeof(buf));
-#ifdef HAVE_PREAD64
-		read_count = pread64(fd_in, buf, to_read, *off_in);
-#else
-		read_count = pread(fd_in, buf, to_read, *off_in);
-#endif
+		read_count = erofs_os_pread(fd_in, buf, to_read, *off_in);
 		if (read_count == 0)
 			/* End of file reached prematurely. */
 			return copied;
@@ -476,11 +476,7 @@ static ssize_t __erofs_copy_file_range(int fd_in, u64 *off_in,
 		for (p = buf; p < end; ) {
 			ssize_t write_count;
 
-#ifdef HAVE_PWRITE64
-			write_count = pwrite64(fd_out, p, end - p, *off_out);
-#else
-			write_count = pwrite(fd_out, p, end - p, *off_out);
-#endif
+			write_count = erofs_os_pwrite(fd_out, p, end - p, *off_out);
 			if (write_count < 0) {
 				/*
 				 * Adjust the input read position to match what
@@ -577,7 +573,7 @@ off_t erofs_io_lseek(struct erofs_vfile *vf, u64 offset, int whence)
 	if (vf->ops)
 		return vf->ops->lseek(vf, offset, whence);
 
-	ret = lseek(vf->fd, offset, whence);
+	ret = erofs_os_lseek(vf->fd, offset, whence);
 	return ret < 0 ? -errno : ret;
 }
 
@@ -653,7 +649,7 @@ int erofs_io_xcopy(struct erofs_vfile *vout, off_t pos,
 #endif
 #if defined(HAVE_SYS_SENDFILE_H) && defined(HAVE_SENDFILE)
 		if (len && !noseek) {
-			ret = lseek(vout->fd, pos, SEEK_SET);
+			ret = erofs_os_lseek(vout->fd, pos, SEEK_SET);
 			if (ret == pos) {
 				ret = sendfile(vout->fd, vin->fd, NULL, len);
 				if (ret > 0) {
