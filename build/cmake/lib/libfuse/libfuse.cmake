@@ -23,7 +23,7 @@ check_symbol_exists(iconv "iconv.h" HAVE_ICONV)
 check_struct_has_member("struct stat" "st_atim" "sys/stat.h" HAVE_STRUCT_STAT_ST_ATIM)
 check_struct_has_member("struct stat" "st_atimespec" "sys/stat.h" HAVE_STRUCT_STAT_ST_ATIMESPEC)
 
-file(WRITE "${libfuse_headers}/fuse_config.h" [=[
+file(WRITE "${libfuse_headers}/libfuse_config.h" [=[
 #pragma once
 #define FUSE_HOTFIX_VERSION 0
 #define FUSE_MAJOR_VERSION 3
