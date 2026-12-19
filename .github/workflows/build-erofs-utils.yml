@@ -237,6 +237,8 @@ jobs:
 
       - name: Build erofs-utils
         run: |
+          mkdir -p src/core/libcutils/include/linux
+          cp build/sources/capability.h src/core/libcutils/include/linux/capability.h
           chmod a+x build_cygwin.sh
           ./build_cygwin.sh
 
