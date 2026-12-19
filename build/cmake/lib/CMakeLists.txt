@@ -22,7 +22,7 @@ endif ()
 set(BUILD_SHARED_LIBS OFF)
 set(XXHASH_BUILD_ENABLE_INLINE_API ON)
 set(XXHASH_BUILD_XXHSUM OFF)
-add_subdirectory("${LIB_DIR}/xxHash/cmake_unofficial" "xxHash")
+add_subdirectory("${LIB_DIR}/xxHash/build/cmake" "xxHash")
 
 # LZ4
 set(CMAKE_POLICY_DEFAULT_CMP0077 NEW)
