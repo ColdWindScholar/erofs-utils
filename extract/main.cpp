@@ -4,6 +4,7 @@
  */
 
 #include <getopt.h>
+#include <errno.h>
 #include <erofs/io.h>
 #include <erofs/config.h>
 #include <erofs/print.h>
