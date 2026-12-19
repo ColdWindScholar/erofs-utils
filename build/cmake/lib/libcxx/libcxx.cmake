@@ -15,7 +15,6 @@ set(LIBCXX_SOURCES
 	chrono.cpp
 	condition_variable.cpp
 	condition_variable_destructor.cpp
-	debug.cpp
 	exception.cpp
 	filesystem/directory_iterator.cpp
 	filesystem/int128_builtins.cpp
