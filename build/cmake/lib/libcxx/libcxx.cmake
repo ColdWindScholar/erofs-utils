@@ -43,11 +43,9 @@ set(LIBCXX_SOURCES
 	system_error.cpp
 	thread.cpp
 	typeinfo.cpp
-	utility.cpp
 	valarray.cpp
 	variant.cpp
 	vector.cpp
-	verbose_abort.cpp
 )
 
 list(TRANSFORM LIBCXX_SOURCES PREPEND ${TARGET_SRC_DIR}/src/)
