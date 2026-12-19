@@ -30,7 +30,6 @@ configure_file(
 set(LIBFUSE_DEFAULTS_CFLAGS
 	"-DFUSE_USE_VERSION=316"
 	"-D_REENTRANT"
-	"-DHAVE_LIBFUSE_PRIVATE_CONFIG_H"
 	"-Wall"
 	"-Wextra"
 	"-Wno-sign-compare"

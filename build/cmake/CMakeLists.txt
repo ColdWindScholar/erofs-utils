@@ -7,7 +7,6 @@ set(CMAKE_CXX_SCAN_FOR_MODULES OFF)
 
 set(CMAKE_VERBOSE_MAKEFILE ON)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
-include_directories(${CMAKE_CURRENT_BINARY_DIR}/sources/include)
 # File options
 add_definitions(
 	"-D_FILE_OFFSET_BITS=64"
