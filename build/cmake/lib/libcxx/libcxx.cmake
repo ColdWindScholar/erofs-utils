@@ -25,7 +25,6 @@ set(LIBCXX_SOURCES
 	ios.cpp
 	ios.instantiations.cpp
 	iostream.cpp
-	legacy_debug_handler.cpp
 	legacy_pointer_safety.cpp
 	locale.cpp
 	memory.cpp
