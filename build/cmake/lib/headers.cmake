@@ -13,6 +13,7 @@ set(libselinux_headers            "${LIB_DIR}/selinux/libselinux/include"       
 set(libfuse_headers               "${LIB_DIR}/libfuse/include"                      CACHE INTERNAL "libfuse_headers")
 set(liberofs_headers
 	"${PROJECT_ROOT_DIR}/include"
+	"${PROJECT_ROOT_DIR}/lib"
 	"${CMAKE_BINARY_DIR}"
 	CACHE INTERNAL "liberofs_headers"
 )
