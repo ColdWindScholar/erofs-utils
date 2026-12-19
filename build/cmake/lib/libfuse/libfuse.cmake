@@ -22,14 +22,20 @@ check_symbol_exists(setxattr "sys/xattr.h" HAVE_SETXATTR)
 check_symbol_exists(iconv "iconv.h" HAVE_ICONV)
 check_struct_has_member("struct stat" "st_atim" "sys/stat.h" HAVE_STRUCT_STAT_ST_ATIM)
 check_struct_has_member("struct stat" "st_atimespec" "sys/stat.h" HAVE_STRUCT_STAT_ST_ATIMESPEC)
-configure_file(
-	"${CMAKE_CURRENT_SOURCE_DIR}/libfuse/fuse_config.h.in"
-	"${libfuse_headers}/fuse_config.h"
-)
+
+file(WRITE "${libfuse_headers}/fuse_config.h" [=[
+#pragma once
+#define FUSE_HOTFIX_VERSION 0
+#define FUSE_MAJOR_VERSION 3
+#define FUSE_MINOR_VERSION 19
+#define FUSE_RC_VERSION rc0
+#define LIBFUSE_BUILT_WITH_VERSIONED_SYMBOLS 1
+]=])
 
 set(LIBFUSE_DEFAULTS_CFLAGS
 	"-DFUSE_USE_VERSION=316"
 	"-D_REENTRANT"
+	"-DHAVE_LIBFUSE_PRIVATE_CONFIG_H"
 	"-Wall"
 	"-Wextra"
 	"-Wno-sign-compare"
