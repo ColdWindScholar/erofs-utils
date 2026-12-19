@@ -118,6 +118,7 @@ set(liberofs_srcs
 	"${TARGET_SRC_DIR}/global.c"
 	"${TARGET_SRC_DIR}/importer.c"
 	"${TARGET_SRC_DIR}/base64.c"
+	"${TARGET_SRC_DIR}/manifest.c"
 	"${TARGET_SRC_DIR}/compressor_lz4.c"
 	"${TARGET_SRC_DIR}/compressor_lz4hc.c"
 	"${TARGET_SRC_DIR}/compressor_liblzma.c"
